@@ -1,0 +1,55 @@
+TG Account Pilot — Project Progress
+===================================
+
+Branding
+--------
+- Project name: TG Account Pilot
+- Credit: by happiness
+- Username: @emxworld
+- Shared identity values live in config.py so the bot and future web interface can reuse them.
+
+Completed
+---------
+- Created the new root-level Telegram bot in bot.py.
+- Added an empty .env starting with BOT_TOKEN=.
+- Added .env.example, .gitignore, requirements.txt, and README.md.
+- Added inline-button account management.
+- Added Telegram account login flow for API ID, API hash, phone number, login code, and 2FA password.
+- Login codes are submitted exactly as entered; the user is told to preserve Telegram's spaces.
+- Connected account sessions and API data are saved in .env for restart persistence.
+- Enforced one connected Telegram account per bot user.
+- Added login cancellation.
+- Added Ping; the connected account's result is sent to the bot control chat.
+- Added Runtime display to the inline menu.
+- Removed automatic login-code formatting to avoid corrupting Telegram login submissions.
+- Added timestamped JSON account activity logging in activity_log.json with sensitive login values excluded.
+- Added callback timeout handling and longer Telegram HTTP timeouts.
+- Added configurable group/channel auto-join and bot-chat account setup menu.
+- Added persistent vvwatch, anti-delete, anti-edit, and help controls for connected accounts.
+- Added pause/resume and confirmed deletion in the merged account/command menu.
+- Removed automatic login-code formatting; codes are submitted exactly as entered, with a fresh code requested after expiration.
+- Confirmed bot.py syntax successfully.
+- Confirmed the existing cypherus folder was not modified.
+
+Current architecture
+--------------------
+- Telegram Bot API chat is the only control panel and delivery destination for account-related output.
+- One bot user owns at most one connected Telegram account; account selectors and multi-account flows were removed.
+- `vvwatch`, `anti-delete`, `anti-edit`, help, ping, runtime, pause/resume, and confirmed deletion are available inline.
+- Connected account sessions remain in `.env`; `activity_log.json` stores account activity only.
+- The Telethon userbot client is restored, handler-registered, and kept connected on every startup.
+- Saved Messages receives only a fresh welcome message with the control-bot link; extracted media and detected account events are delivered only through the bot.
+- Fixed inline callbacks for image-based control panels by editing captions instead of attempting to edit nonexistent message text.
+- Configured `WELCOME_IMAGE_URL` is included in the Saved Messages welcome message.
+
+How to run
+----------
+1. Put the BotFather token into .env as BOT_TOKEN=...
+2. Install dependencies: pip install -r requirements.txt
+3. Start: python bot.py
+4. Open the bot and press /start.
+
+Important
+---------
+- Keep .env private. It contains bot credentials and, after login, Telegram sessions and API details.
+- Update this file briefly after every meaningful project change so another contributor or AI can resume accurately.

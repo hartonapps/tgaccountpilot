@@ -1,0 +1,728 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import time
+from datetime import datetime, timezone
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+from dotenv import dotenv_values
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+from telegram.error import NetworkError, TimedOut
+from telethon import TelegramClient, errors, events, functions, types
+from telethon.sessions import StringSession
+
+from config import (
+    APP_NAME,
+    APP_SIGNATURE,
+    OFFICIAL_CHANNEL_USERNAME,
+    OFFICIAL_GROUP_USERNAME,
+    WELCOME_IMAGE_URL,
+)
+
+ROOT = Path(__file__).resolve().parent
+ENV_FILE = ROOT / ".env"
+ACTIVITY_LOG = ROOT / "activity_log.json"
+logger = logging.getLogger(APP_NAME.lower().replace(" ", "-"))
+START_TIME = time.monotonic()
+
+
+@dataclass
+class LoginFlow:
+    api_id: int | None = None
+    api_hash: str = ""
+    phone: str = ""
+    phone_code_hash: str = ""
+    client: TelegramClient | None = None
+    step: str = "api_id"
+
+
+def load_accounts() -> list[dict]:
+    raw = dotenv_values(ENV_FILE).get("CONNECTED_ACCOUNTS_JSON", "[]") or "[]"
+    try:
+        accounts = json.loads(raw)
+        if not isinstance(accounts, list):
+            return []
+        unique: list[dict] = []
+        owners: set[int] = set()
+        for account in accounts:
+            owner_id = account.get("owner_id")
+            if owner_id in owners:
+                continue
+            owners.add(owner_id)
+            unique.append(account)
+        return unique
+    except json.JSONDecodeError:
+        logger.warning("CONNECTED_ACCOUNTS_JSON is invalid; starting with no accounts")
+        return []
+
+
+def get_account(owner_id: int) -> dict | None:
+    return next((item for item in load_accounts() if item.get("owner_id") == owner_id), None)
+
+
+def record_action(action: str, user_id: int | None = None, **details: object) -> None:
+    """Store safe, timestamped bot actions without secrets or login values."""
+    entry: dict[str, object] = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "action": action,
+    }
+    if user_id is not None:
+        entry["user_id"] = user_id
+    if details:
+        entry["details"] = details
+    try:
+        current = json.loads(ACTIVITY_LOG.read_text(encoding="utf-8")) if ACTIVITY_LOG.exists() else []
+        if not isinstance(current, list):
+            current = []
+    except (OSError, json.JSONDecodeError):
+        current = []
+    current.append(entry)
+    try:
+        ACTIVITY_LOG.write_text(json.dumps(current[-5000:], indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        logger.exception("Could not write activity log")
+
+
+def save_env_value(key: str, value: str) -> None:
+    lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
+    rendered = value.replace("\\", "\\\\").replace('"', '\\"')
+    replacement = f'{key}="{rendered}"'
+    found = False
+    output: list[str] = []
+    for line in lines:
+        if line.strip().startswith(f"{key}="):
+            output.append(replacement)
+            found = True
+        else:
+            output.append(line)
+    if not found:
+        output.append(replacement)
+    ENV_FILE.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
+
+
+def persist_accounts(accounts: list[dict]) -> None:
+    save_env_value("CONNECTED_ACCOUNTS_JSON", json.dumps(accounts, separators=(",", ":")))
+
+
+def main_menu(account: dict | None = None) -> InlineKeyboardMarkup:
+    if not account:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("➕ Connect Telegram account", callback_data="connect")],
+            [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
+        ])
+    settings = account_settings(account)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👁 vvwatch", callback_data="feature:vvwatch")],
+        [InlineKeyboardButton("🗑 anti-delete", callback_data="feature:anti_delete")],
+        [InlineKeyboardButton("✏️ anti-edit", callback_data="feature:anti_edit")],
+        [InlineKeyboardButton("❔ Help", callback_data="help")],
+        [InlineKeyboardButton("📡 Ping", callback_data="ping")],
+        [InlineKeyboardButton("⏱ Runtime", callback_data="runtime")],
+        [InlineKeyboardButton(
+            "▶️ Resume account" if settings.get("paused") else "⏸ Pause account",
+            callback_data="resume" if settings.get("paused") else "pause",
+        )],
+        [InlineKeyboardButton("🗑 Delete account", callback_data="delete")],
+        [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
+    ])
+
+
+def format_runtime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, total = divmod(total, 86400)
+    hours, total = divmod(total, 3600)
+    minutes, secs = divmod(total, 60)
+    return f"{days}d {hours}h {minutes}m {secs}s"
+
+
+def account_settings(account: dict) -> dict:
+    settings = account.setdefault("settings", {})
+    settings.setdefault("vvwatch", False)
+    settings.setdefault("anti_delete", False)
+    settings.setdefault("anti_edit", False)
+    settings.setdefault("paused", False)
+    return settings
+
+
+def account_key(account: dict) -> str:
+    return f"{account.get('owner_id')}:{account.get('telegram_user_id')}"
+
+
+async def send_account_output(
+    application: Application,
+    account: dict,
+    text: str,
+    document=None,
+) -> None:
+    """Deliver extracted account output only to the control bot chat."""
+    chat_id = account.get("owner_id")
+    try:
+        if document is not None:
+            await application.bot.send_document(
+                chat_id=chat_id,
+                document=document,
+                caption=text,
+                reply_markup=main_menu(account),
+            )
+        else:
+            await application.bot.send_message(chat_id=chat_id, text=text, reply_markup=main_menu(account))
+    except Exception as exc:
+        record_action("bot_output_failed", account.get("owner_id"), error=exc.__class__.__name__)
+
+
+async def send_control_setup(application: Application, client: TelegramClient, account: dict) -> None:
+    chat_id = account.get("owner_id")
+    bot_user = await application.bot.get_me()
+    bot_link = f"https://t.me/{bot_user.username}" if bot_user.username else "Open the control bot chat"
+    caption = f"{APP_NAME}\n{APP_SIGNATURE}\n\nAccount control panel:\n{bot_link}"
+    try:
+        try:
+            if WELCOME_IMAGE_URL.strip():
+                await client.send_file("me", WELCOME_IMAGE_URL.strip(), caption=caption)
+            else:
+                await client.send_message("me", caption)
+            record_action("saved_messages_panel_sent", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
+        except Exception as exc:
+            record_action("saved_messages_panel_failed", account.get("owner_id"), error=exc.__class__.__name__)
+        if WELCOME_IMAGE_URL.strip():
+            message = await application.bot.send_photo(
+                chat_id=chat_id,
+                photo=WELCOME_IMAGE_URL.strip(),
+                caption=caption,
+                reply_markup=main_menu(account),
+            )
+        else:
+            message = await application.bot.send_message(chat_id=chat_id, text=caption, reply_markup=main_menu(account))
+        try:
+            await application.bot.pin_chat_message(chat_id=chat_id, message_id=message.message_id, disable_notification=True)
+        except Exception:
+            pass
+        record_action("control_panel_sent", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
+    except Exception as exc:
+        record_action("control_panel_send_failed", account.get("owner_id"), error=exc.__class__.__name__)
+
+
+def save_account_settings(account: dict, **changes: bool) -> None:
+    accounts = load_accounts()
+    for item in accounts:
+        if account_key(item) == account_key(account):
+            account_settings(item).update(changes)
+            account["settings"] = item["settings"]
+            persist_accounts(accounts)
+            return
+
+
+def normalize_target(value: str) -> str:
+    return (value or "").strip().replace("https://t.me/", "").lstrip("@").rstrip("/")
+
+
+async def join_configured_chats(client: TelegramClient, account: dict) -> None:
+    for kind, target in (("group", OFFICIAL_GROUP_USERNAME), ("channel", OFFICIAL_CHANNEL_USERNAME)):
+        target = (target or "").strip()
+        if not target:
+            continue
+        try:
+            if "+" in target or "joinchat/" in target:
+                invite_hash = target.split("+")[-1].split("/")[-1].split("?")[0]
+                await client(functions.messages.ImportChatInviteRequest(hash=invite_hash))
+            else:
+                await client(functions.channels.JoinChannelRequest(channel=normalize_target(target)))
+            record_action("joined_configured_chat", account.get("owner_id"), kind=kind, target=normalize_target(target))
+        except errors.UserAlreadyParticipantError:
+            record_action("configured_chat_already_joined", account.get("owner_id"), kind=kind, target=normalize_target(target))
+        except Exception as exc:
+            logger.info("Could not join %s %s: %s", kind, target, exc)
+            record_action("configured_chat_join_failed", account.get("owner_id"), kind=kind, error=exc.__class__.__name__)
+
+
+def control_feature_text(feature: str, enabled: bool) -> str:
+    details = {
+        "vvwatch": "Watches incoming view-once or expiring media and sends a copy here.",
+        "anti_delete": "Sends cached incoming message details here when a message is deleted.",
+        "anti_edit": "Sends the old and new message text here when an incoming message is edited.",
+    }
+    return f"{feature.replace('_', '-')}\n\n{details[feature]}\n\nStatus: {'ON' if enabled else 'OFF'}"
+
+
+def control_feature_buttons(feature: str, enabled: bool) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"{'✅' if enabled else '⬜'} On", callback_data=f"feature_set:{feature}:on"),
+            InlineKeyboardButton(f"{'✅' if not enabled else '⬜'} Off", callback_data=f"feature_set:{feature}:off"),
+        ],
+        [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
+    ])
+
+
+def control_help_buttons() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👁 vvwatch", callback_data="help:vvwatch")],
+        [InlineKeyboardButton("🗑 anti-delete", callback_data="help:anti_delete")],
+        [InlineKeyboardButton("✏️ anti-edit", callback_data="help:anti_edit")],
+        [InlineKeyboardButton("❔ help", callback_data="help:help")],
+        [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
+    ])
+
+
+def control_help_text(feature: str | None = None) -> str:
+    details = {
+        "vvwatch": "👁 vvwatch\nSends incoming view-once or expiring media to this control chat.\n\nUse the On/Off buttons.",
+        "anti_delete": "🗑 anti-delete\nSends deleted incoming message details to this control chat.\n\nUse the On/Off buttons.",
+        "anti_edit": "✏️ anti-edit\nSends the old and new text when an incoming message is edited.\n\nUse the On/Off buttons.",
+        "help": "❔ help\nShows the available account commands.",
+    }
+    return details[feature] if feature else f"{APP_NAME} commands\n\nSelect a command."
+
+
+def control_account_text(account: dict) -> str:
+    settings = account_settings(account)
+    name = account.get("name") or account.get("username") or account.get("phone", "account")
+    return f"{APP_NAME}\n{APP_SIGNATURE}\n\nAccount: {name}\nStatus: {'PAUSED' if settings.get('paused') else 'ACTIVE'}"
+
+
+async def register_account_handlers(client: TelegramClient, account: dict, application: Application) -> None:
+    account_settings(account)
+    message_cache: dict[tuple[int, int], dict[str, object]] = {}
+    private_cache: dict[int, dict[str, object]] = {}
+
+    @client.on(events.NewMessage(incoming=True))
+    async def account_message_handler(event):
+        msg = event.message
+        if account_settings(account).get("paused"):
+            return
+        message_cache[(int(event.chat_id), int(msg.id))] = {
+            "text": msg.raw_text or "",
+            "sender_id": event.sender_id,
+        }
+        if event.is_private:
+            private_cache[int(msg.id)] = {
+                "chat_id": int(event.chat_id),
+                "text": msg.raw_text or "",
+                "sender_id": event.sender_id,
+            }
+        settings = account_settings(account)
+        media = getattr(msg, "media", None)
+        is_expiring = bool(getattr(msg, "ttl_period", None) or getattr(media, "ttl_seconds", None))
+        if settings.get("vvwatch") and media and is_expiring:
+            try:
+                saved_path = await msg.download_media(file=ROOT / "account_media" / str(account.get("telegram_user_id")))
+                if saved_path:
+                    await send_account_output(application, account, "👁 vvwatch saved incoming expiring media.", document=saved_path)
+                    record_action("vvwatch_saved_media", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
+            except Exception as exc:
+                record_action("vvwatch_save_failed", account.get("owner_id"), error=exc.__class__.__name__)
+
+    @client.on(events.MessageDeleted())
+    async def deleted_handler(event):
+        if account_settings(account).get("paused") or not account_settings(account).get("anti_delete"):
+            return
+        for message_id in event.deleted_ids:
+            chat_id = getattr(event, "chat_id", None)
+            cached = message_cache.get((int(chat_id), int(message_id))) if chat_id is not None else None
+            if cached:
+                await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
+                record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
+
+    @client.on(events.Raw(types.UpdateDeleteMessages))
+    async def private_deleted_handler(update):
+        if account_settings(account).get("paused") or not account_settings(account).get("anti_delete"):
+            return
+        for message_id in getattr(update, "messages", []) or []:
+            cached = private_cache.get(int(message_id))
+            if cached:
+                await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
+                record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
+
+    @client.on(events.MessageEdited(incoming=True))
+    async def edited_handler(event):
+        if account_settings(account).get("paused") or not account_settings(account).get("anti_edit"):
+            return
+        key = (int(event.chat_id), int(event.message.id))
+        old = message_cache.get(key)
+        new_text = event.raw_text or ""
+        if old and old.get("text") != new_text:
+            await send_account_output(application, account, f"✏️ Edited message\nOld: {old.get('text') or '[media]'}\nNew: {new_text}")
+            record_action("anti_edit_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
+        message_cache[key] = {"text": new_text, "sender_id": event.sender_id}
+
+
+async def setup_account_client(client: TelegramClient, account: dict, application: Application, send_menu: bool = False) -> None:
+    account_settings(account)
+    await join_configured_chats(client, account)
+    await register_account_handlers(client, account, application)
+    if send_menu:
+        await send_control_setup(application, client, account)
+
+
+async def start_account_clients(application: Application) -> None:
+    clients = application.bot_data.setdefault("account_clients", {})
+    accounts = load_accounts()
+    persist_accounts(accounts)
+    for account in accounts:
+        try:
+            client = TelegramClient(StringSession(account["session"]), account["api_id"], account["api_hash"])
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                continue
+            await setup_account_client(client, account, application, send_menu=True)
+            clients[account_key(account)] = client
+        except Exception as exc:
+            logger.info("Could not restore account client: %s", exc)
+            record_action("account_restore_failed", account.get("owner_id"), error=exc.__class__.__name__)
+
+
+async def stop_account_clients(application: Application) -> None:
+    for client in application.bot_data.get("account_clients", {}).values():
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+async def close_flow(context: ContextTypes.DEFAULT_TYPE, user_id: int, disconnect: bool = True) -> None:
+    flows = context.application.bot_data["flows"]
+    flow = flows.pop(user_id, None)
+    if disconnect and flow and flow.client:
+        try:
+            await flow.client.disconnect()
+        except Exception:
+            logger.exception("Could not close login client")
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    account = get_account(update.effective_user.id)
+    await update.effective_message.reply_text(
+        control_account_text(account) if account else f"{APP_NAME}\n{APP_SIGNATURE}\n\nNo account connected.",
+        reply_markup=main_menu(account),
+    )
+
+
+async def edit_query_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
+    """Edit normal control messages and image-based welcome messages safely."""
+    if query.message and query.message.photo:
+        await query.edit_message_caption(caption=text, reply_markup=reply_markup)
+    else:
+        await query.edit_message_text(text=text, reply_markup=reply_markup)
+
+
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    user_id = update.effective_user.id
+    try:
+        await query.answer()
+    except (TimedOut, NetworkError):
+        logger.info("Callback acknowledgement timed out for %s", user_id)
+    if query.data == "connect":
+        if get_account(user_id):
+            await edit_query_message(query, "One account is already connected.", main_menu(get_account(user_id)))
+            return
+        record_action("login_started", user_id)
+        await close_flow(context, user_id)
+        context.application.bot_data["flows"][user_id] = LoginFlow()
+        await edit_query_message(
+            query,
+            "Send your Telegram API ID.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
+            ]),
+        )
+    elif query.data == "main":
+        await close_flow(context, user_id)
+        account = get_account(user_id)
+        await edit_query_message(
+            query,
+            control_account_text(account) if account else f"{APP_NAME}\n{APP_SIGNATURE}\n\nNo account connected.",
+            main_menu(account),
+        )
+    elif query.data == "help":
+        await edit_query_message(query, control_help_text(), control_help_buttons())
+    elif query.data.startswith("help:"):
+        feature = query.data.split(":", 1)[1]
+        await edit_query_message(query, control_help_text(feature), control_feature_buttons(feature, bool(account_settings(get_account(user_id) or {}).get(feature, False))) if feature != "help" else control_help_buttons())
+    elif query.data.startswith("feature:"):
+        feature = query.data.split(":", 1)[1]
+        account = get_account(user_id)
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            enabled = bool(account_settings(account).get(feature))
+            await edit_query_message(query, control_feature_text(feature, enabled), control_feature_buttons(feature, enabled))
+    elif query.data.startswith("feature_set:"):
+        _, feature, state = query.data.split(":", 2)
+        account = get_account(user_id)
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            enabled = state == "on"
+            save_account_settings(account, **{feature: enabled})
+            record_action("account_feature_changed", user_id, feature=feature, enabled=enabled)
+            await edit_query_message(query, control_feature_text(feature, enabled), control_feature_buttons(feature, enabled))
+    elif query.data in {"pause", "resume"}:
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            paused = query.data == "pause"
+            save_account_settings(account, paused=paused)
+            record_action("account_paused" if paused else "account_resumed", user_id, telegram_user_id=account.get("telegram_user_id"))
+            await edit_query_message(query, control_account_text(account), main_menu(account))
+    elif query.data == "delete":
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            await edit_query_message(
+                query,
+                "Delete this account?\nThis cannot be undone.",
+                InlineKeyboardMarkup([
+                    [InlineKeyboardButton("❌ Delete permanently", callback_data="delete_confirm")],
+                    [InlineKeyboardButton("Keep account", callback_data="main")],
+                    [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
+                ]),
+            )
+    elif query.data == "delete_confirm":
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            client = context.application.bot_data.get("account_clients", {}).pop(account_key(account), None)
+            if client:
+                await client.disconnect()
+            persist_accounts([item for item in load_accounts() if account_key(item) != account_key(account)])
+            record_action("account_deleted", user_id, telegram_user_id=account.get("telegram_user_id"))
+            await edit_query_message(query, "Account deleted.", main_menu())
+    elif query.data == "ping":
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "No connected account.", main_menu())
+        elif account_settings(account).get("paused"):
+            await edit_query_message(query, "Account is paused.", main_menu(account))
+        else:
+            client = context.application.bot_data.get("account_clients", {}).get(account_key(account))
+            temporary = False
+            try:
+                if not client:
+                    client = TelegramClient(StringSession(account["session"]), account["api_id"], account["api_hash"])
+                    await client.connect()
+                    temporary = True
+                started = time.perf_counter()
+                me = await client.get_me()
+                latency_ms = (time.perf_counter() - started) * 1000
+                await context.bot.send_message(
+                    user_id,
+                    f"Ping: {latency_ms:.0f} ms",
+                    reply_markup=main_menu(account),
+                )
+                record_action("ping_saved", user_id, telegram_user_id=me.id, latency_ms=round(latency_ms))
+                await edit_query_message(query, control_account_text(account), main_menu(account))
+            except Exception as exc:
+                record_action("ping_failed", user_id, error=exc.__class__.__name__)
+                await edit_query_message(query, "Ping failed.", main_menu(account))
+            finally:
+                if temporary and client:
+                    await client.disconnect()
+    elif query.data == "runtime":
+        await edit_query_message(query, f"Runtime: {format_runtime(time.monotonic() - START_TIME)}", main_menu(get_account(user_id)))
+    elif query.data == "cancel":
+        record_action("login_cancelled", user_id)
+        await close_flow(context, user_id)
+        await edit_query_message(query, "Login cancelled.", main_menu(get_account(user_id)))
+
+
+async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    flow: LoginFlow | None = context.application.bot_data["flows"].get(user_id)
+    if not flow:
+        await update.effective_message.reply_text("Use /start to open the account menu.", reply_markup=main_menu(get_account(user_id)))
+        return
+
+    text = (update.effective_message.text or "").strip()
+    accounts = load_accounts()
+    try:
+        # If the API-hash prompt was delivered but its reply was lost during a
+        # network interruption, accept the resent hash while the flow is at phone.
+        if flow.step == "phone" and re.fullmatch(r"[A-Fa-f0-9]{32}", text):
+            flow.api_hash = text
+            if not flow.client or not flow.client.is_connected():
+                flow.client = TelegramClient(StringSession(), flow.api_id, flow.api_hash)
+                await flow.client.connect()
+            await update.effective_message.reply_text("Send your phone number with country code.")
+            return
+
+        if flow.step == "api_id":
+            if not text.isdigit() or int(text) <= 0:
+                raise ValueError("API ID must be a positive number.")
+            flow.api_id = int(text)
+            flow.step = "api_hash"
+            await update.effective_message.reply_text("Send your Telegram API hash.")
+            return
+
+        if flow.step == "api_hash":
+            if not re.fullmatch(r"[A-Za-z0-9]{20,}", text):
+                raise ValueError("That API hash does not look valid. Send the hash from my.telegram.org.")
+            flow.api_hash = text
+            if get_account(user_id):
+                await close_flow(context, user_id)
+                await update.effective_message.reply_text(
+                    "One account is already connected.",
+                    reply_markup=main_menu(get_account(user_id)),
+                )
+                return
+            flow.client = TelegramClient(StringSession(), flow.api_id, flow.api_hash)
+            await flow.client.connect()
+            flow.step = "phone"
+            await update.effective_message.reply_text("Send your phone number with country code.")
+            return
+
+        if flow.step == "phone":
+            if not re.fullmatch(r"\+[1-9]\d{6,14}", text.replace(" ", "")):
+                raise ValueError("Send a valid phone number with +country code.")
+            flow.phone = text.replace(" ", "")
+            sent = await flow.client.send_code_request(flow.phone)
+            flow.phone_code_hash = sent.phone_code_hash
+            flow.step = "code"
+            await update.effective_message.reply_text(
+                "Send the code exactly as Telegram shows it, including spaces.\n"
+                "Do not add or remove spaces."
+            )
+            return
+
+        if flow.step == "code":
+            if not re.fullmatch(r"[0-9 ]+", text):
+                raise ValueError("Send the login code as numbers.")
+            code = text
+            try:
+                await flow.client.sign_in(phone=flow.phone, code=code, phone_code_hash=flow.phone_code_hash)
+            except errors.SessionPasswordNeededError:
+                flow.step = "password"
+                await update.effective_message.reply_text("Send your 2FA password.")
+                return
+            await finish_login(update, context, flow, accounts, user_id)
+            return
+
+        if flow.step == "password":
+            await flow.client.sign_in(password=text)
+            await finish_login(update, context, flow, accounts, user_id)
+    except errors.PhoneCodeExpiredError:
+        try:
+            sent = await flow.client.send_code_request(flow.phone)
+            flow.phone_code_hash = sent.phone_code_hash
+            flow.step = "code"
+            record_action("login_code_expired", user_id)
+            await update.effective_message.reply_text(
+                "Code expired. A new code was sent. Send it exactly as Telegram shows it."
+            )
+        except Exception as exc:
+            record_action("login_code_refresh_failed", user_id, error=exc.__class__.__name__)
+            await update.effective_message.reply_text("Code expired. Start login again.")
+    except errors.PhoneCodeInvalidError as exc:
+        record_action("login_code_failed", user_id, error=exc.__class__.__name__)
+        await update.effective_message.reply_text("Invalid code. Send it again.")
+    except errors.PasswordHashInvalidError:
+        record_action("login_password_failed", user_id)
+        await update.effective_message.reply_text("Wrong 2FA password. Send it again.")
+    except errors.PhoneNumberInvalidError:
+        record_action("phone_failed", user_id)
+        flow.step = "phone"
+        await update.effective_message.reply_text("Telegram rejected that phone number. Send it again with +country code.")
+    except (httpx.ConnectError, httpx.TimeoutException, ConnectionError, TimeoutError) as exc:
+        logger.info("Network interruption during login for %s: %s", user_id, exc.__class__.__name__)
+        record_action("login_network_error", user_id, error=exc.__class__.__name__, step=flow.step)
+    except Exception as exc:
+        logger.info("Login step failed for %s: %s", user_id, exc)
+        record_action("login_step_failed", user_id, error=exc.__class__.__name__, step=flow.step)
+        await update.effective_message.reply_text("Login step failed. Try again or press Cancel.")
+
+
+async def finish_login(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    flow: LoginFlow,
+    accounts: list[dict],
+    owner_id: int,
+) -> None:
+    me = await flow.client.get_me()
+    if get_account(owner_id):
+        await close_flow(context, owner_id)
+        await update.effective_message.reply_text("One account is already connected.", reply_markup=main_menu(get_account(owner_id)))
+        return
+    account = {
+        "owner_id": owner_id,
+        "api_id": flow.api_id,
+        "api_hash": flow.api_hash,
+        "phone": flow.phone,
+        "telegram_user_id": me.id,
+        "username": me.username or "",
+        "name": " ".join(filter(None, [me.first_name, me.last_name])),
+        "session": flow.client.session.save(),
+        "settings": {"vvwatch": False, "anti_delete": False, "anti_edit": False},
+    }
+    accounts.append(account)
+    persist_accounts(accounts)
+    record_action(
+        "account_connected",
+        owner_id,
+        telegram_user_id=me.id,
+        api_id=flow.api_id,
+        phone=f"{flow.phone[:3]}***{flow.phone[-2:]}",
+    )
+    try:
+        await setup_account_client(flow.client, account, context.application, send_menu=True)
+    except Exception as exc:
+        logger.info("Account setup completed with feature setup error: %s", exc)
+        record_action("account_setup_failed", owner_id, error=exc.__class__.__name__)
+    context.application.bot_data.setdefault("account_clients", {})[account_key(account)] = flow.client
+    await close_flow(context, owner_id, disconnect=False)
+    await update.effective_message.reply_text(
+        f"✅ {APP_NAME} connected {me.first_name or me.username or me.id}.\n"
+        "The account session and API details are saved in .env for restarts.",
+        reply_markup=main_menu(account),
+    )
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.exception("Unhandled bot error", exc_info=context.error)
+
+
+def build_application() -> Application:
+    token = (dotenv_values(ENV_FILE).get("BOT_TOKEN") or "").strip()
+    if not token:
+        raise SystemExit("Set BOT_TOKEN in .env before starting the bot.")
+    app = (
+        Application.builder()
+        .token(token)
+        .post_init(start_account_clients)
+        .post_stop(stop_account_clients)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(30)
+        .build()
+    )
+    app.bot_data["flows"] = {}
+    app.bot_data["account_clients"] = {}
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))
+    app.add_error_handler(error_handler)
+    return app
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    build_application().run_polling(allowed_updates=Update.ALL_TYPES)

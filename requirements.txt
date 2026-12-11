@@ -1,0 +1,4 @@
+python-telegram-bot==22.5
+telethon==1.44.0
+python-dotenv==1.1.1
+httpx==0.28.1
