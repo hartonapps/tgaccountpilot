@@ -28,6 +28,7 @@ from telethon.sessions import StringSession
 from config import (
     APP_NAME,
     APP_SIGNATURE,
+    CONTROL_OWNER_ID,
     OFFICIAL_CHANNEL_USERNAME,
     OFFICIAL_GROUP_USERNAME,
     WELCOME_IMAGE_URL,
@@ -76,26 +77,15 @@ def get_account(owner_id: int) -> dict | None:
 
 
 def record_action(action: str, user_id: int | None = None, **details: object) -> None:
-    """Store safe, timestamped bot actions without secrets or login values."""
-    entry: dict[str, object] = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "action": action,
-    }
-    if user_id is not None:
-        entry["user_id"] = user_id
-    if details:
-        entry["details"] = details
-    try:
-        current = json.loads(ACTIVITY_LOG.read_text(encoding="utf-8")) if ACTIVITY_LOG.exists() else []
-        if not isinstance(current, list):
-            current = []
-    except (OSError, json.JSONDecodeError):
-        current = []
-    current.append(entry)
-    try:
-        ACTIVITY_LOG.write_text(json.dumps(current[-5000:], indent=2) + "\n", encoding="utf-8")
-    except OSError:
-        logger.exception("Could not write activity log")
+    """Compatibility hook; account activity logging is disabled."""
+    return
+
+
+def is_control_owner(user_id: int) -> bool:
+    """Only the configured owner may use this bot or add an account."""
+    if CONTROL_OWNER_ID:
+        return int(CONTROL_OWNER_ID) == int(user_id)
+    return any(int(account.get("owner_id", 0)) == int(user_id) for account in load_accounts())
 
 
 def save_env_value(key: str, value: str) -> None:
@@ -168,16 +158,18 @@ async def send_account_output(
     account: dict,
     text: str,
     document=None,
-) -> None:
+) -> bool:
     """Deliver extracted account output only to the control bot chat."""
     chat_id = account.get("owner_id")
     event_details = account.pop("_event_sender_details", "")
     custom_caption = account.pop("_event_caption", "")
     document = document or account.pop("_event_document", None)
+    cleanup = account.pop("_event_cleanup", None)
     if custom_caption:
         text = custom_caption
-    if event_details:
+    elif event_details:
         text = f"{event_details}\n{text}"
+    delivered = False
     for attempt in range(3):
         try:
             if document is not None:
@@ -188,6 +180,7 @@ async def send_account_output(
                 )
             else:
                 await application.bot.send_message(chat_id=chat_id, text=text)
+            delivered = True
             break
         except (NetworkError, TimedOut) as exc:
             if attempt == 2:
@@ -197,6 +190,9 @@ async def send_account_output(
         except Exception as exc:
             record_action("bot_output_failed", account.get("owner_id"), error=exc.__class__.__name__)
             break
+    if delivered and cleanup:
+        cleanup()
+    return delivered
 
 
 async def send_control_setup(application: Application, client: TelegramClient, account: dict) -> None:
@@ -343,6 +339,7 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
     message_cache: dict[tuple[int, int], dict[str, object]] = {}
     private_cache: dict[int, dict[str, object]] = {}
     reported_deletes: dict[tuple[int, int], float] = {}
+    reported_reactions: dict[tuple[int, int, str], float] = {}
 
     async def sender_details(sender_id: int | None) -> str:
         if not sender_id:
@@ -360,6 +357,19 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
 
     def live_account() -> dict:
         return get_account(account.get("owner_id")) or account
+
+    async def sender_username(sender_id: int | None) -> str:
+        if not sender_id:
+            return ""
+        try:
+            sender = await client.get_entity(sender_id)
+            return (getattr(sender, "username", None) or "").lower()
+        except Exception:
+            return ""
+
+    def is_excluded(settings: dict, feature: str, sender_id: int | None, username: str = "") -> bool:
+        excluded = {str(item).lstrip("@").lower() for item in settings.get("excluded_users", {}).get(feature, [])}
+        return str(sender_id or "") in excluded or (username and username in excluded)
 
     async def event_caption(chat_id: int | None, message_id: int, sender_id: int | None, date=None, suffix: str = "") -> str:
         chat_name = "Unknown chat"
@@ -382,8 +392,9 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
                 sender_username = getattr(sender, "username", None)
             except Exception:
                 pass
-        hashtag = re.sub(r"[^A-Za-z0-9_]", "", sender_name.replace(" ", "_")) or f"User{sender_id or 'unknown'}"
         lines = [
+            "Account event",
+            "",
             f"Chat: {chat_name}",
             f"Username: @{chat_username}" if chat_username else "Username: -",
             f"Chat ID: {chat_id or '-'}",
@@ -392,10 +403,10 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
         if chat_username:
             lines.append(f"Link: https://t.me/{chat_username}/{message_id}")
         lines.extend([
+            "",
             f"From: {sender_name}" + (f" (@{sender_username})" if sender_username else ""),
             f"From ID: {sender_id or '-'}",
             f"Date: {date or '-'}",
-            f"hashtag: #{hashtag.lower()}",
         ])
         if suffix:
             lines.append(suffix)
@@ -411,25 +422,44 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
                 reported_deletes.pop(old_key, None)
         return previous is None or now - previous > 5
 
+    def remove_cached_message(cached: dict[str, object], message_id: int) -> None:
+        path = cached.get("media_path")
+        if path:
+            try:
+                Path(str(path)).unlink(missing_ok=True)
+            except OSError:
+                pass
+        chat_id = cached.get("chat_id")
+        if chat_id is not None:
+            message_cache.pop((int(chat_id), int(message_id)), None)
+        private_cache.pop(int(message_id), None)
+
+    def reaction_text(reaction) -> str:
+        return getattr(reaction, "emoticon", None) or f"custom emoji {getattr(reaction, 'document_id', 'unknown')}"
+
     @client.on(events.NewMessage(incoming=True))
     async def account_message_handler(event):
         msg = event.message
         current = live_account()
+        if int(event.chat_id) == int(current.get("owner_id")):
+            return
         if account_settings(current).get("paused"):
             return
         settings = account_settings(current)
+        username = await sender_username(event.sender_id)
         cached_message = {
             "text": msg.raw_text or "",
             "sender_id": event.sender_id,
+            "sender_username": username,
             "chat_id": int(event.chat_id),
             "message_id": int(msg.id),
             "date": str(msg.date),
         }
         media = getattr(msg, "media", None)
         is_expiring = is_expiring_or_view_once(msg)
-        if settings.get("vvwatch") and is_expiring:
+        if settings.get("vvwatch") and not is_excluded(settings, "vvwatch", event.sender_id, username) and is_expiring:
             cached_message["suppress_delete"] = True
-        if settings.get("anti_delete") and media:
+        if settings.get("anti_delete") and not is_excluded(settings, "anti_delete", event.sender_id, username) and media:
             try:
                 cache_dir = ROOT / "account_media" / str(account.get("telegram_user_id")) / "deleted_cache"
                 cached_path = await msg.download_media(file=cache_dir)
@@ -443,7 +473,7 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
                 "chat_id": int(event.chat_id),
                 **cached_message,
             }
-        if settings.get("vvwatch") and media and is_expiring:
+        if settings.get("vvwatch") and not is_excluded(settings, "vvwatch", event.sender_id, username) and media and is_expiring:
             try:
                 saved_path = cached_message.get("media_path") or await msg.download_media(file=ROOT / "account_media" / str(account.get("telegram_user_id")))
                 if saved_path:
@@ -470,13 +500,15 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
                     None,
                 )
             if cached:
-                if cached.get("suppress_delete") or not claim_delete(cached.get("chat_id"), int(message_id)):
+                if cached.get("suppress_delete") or is_excluded(account_settings(current), "anti_delete", cached.get("sender_id"), cached.get("sender_username", "")) or not claim_delete(cached.get("chat_id"), int(message_id)):
                     continue
                 account["_event_sender_details"] = await sender_details(cached.get("sender_id"))
                 account["_event_document"] = cached.get("media_path")
                 account["_event_caption"] = await event_caption(
-                    cached.get("chat_id"), int(cached.get("message_id", message_id)), cached.get("sender_id"), cached.get("date"), "Event: deleted message"
+                    cached.get("chat_id"), int(cached.get("message_id", message_id)), cached.get("sender_id"), cached.get("date"),
+                    f"Event: deleted message\n\nMessage:\n{cached.get('text') or '[media]'}"
                 )
+                account["_event_cleanup"] = lambda cached=cached, message_id=message_id: remove_cached_message(cached, int(message_id))
                 await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
                 record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
@@ -488,13 +520,15 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
         for message_id in getattr(update, "messages", []) or []:
             cached = private_cache.get(int(message_id))
             if cached:
-                if cached.get("suppress_delete") or not claim_delete(cached.get("chat_id"), int(message_id)):
+                if cached.get("suppress_delete") or is_excluded(account_settings(current), "anti_delete", cached.get("sender_id"), cached.get("sender_username", "")) or not claim_delete(cached.get("chat_id"), int(message_id)):
                     continue
                 account["_event_sender_details"] = await sender_details(cached.get("sender_id"))
                 account["_event_document"] = cached.get("media_path")
                 account["_event_caption"] = await event_caption(
-                    cached.get("chat_id"), int(cached.get("message_id", message_id)), cached.get("sender_id"), cached.get("date"), "Event: deleted message"
+                    cached.get("chat_id"), int(cached.get("message_id", message_id)), cached.get("sender_id"), cached.get("date"),
+                    f"Event: deleted message\n\nMessage:\n{cached.get('text') or '[media]'}"
                 )
+                account["_event_cleanup"] = lambda cached=cached, message_id=message_id: remove_cached_message(cached, int(message_id))
                 await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
                 record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
@@ -510,7 +544,7 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
             None,
         )
         new_text = event.raw_text or ""
-        if old and old.get("text") != new_text:
+        if old and old.get("text") != new_text and not is_excluded(account_settings(current), "anti_edit", old.get("sender_id"), old.get("sender_username", "")):
             account["_event_sender_details"] = await sender_details(event.sender_id)
             account["_event_caption"] = await event_caption(
                 int(event.chat_id) if event.chat_id is not None else None,
@@ -522,7 +556,48 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
             await send_account_output(application, account, f"✏️ Edited message\nOld: {old.get('text') or '[media]'}\nNew: {new_text}")
             record_action("anti_edit_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
         if key:
-            message_cache[key] = {"text": new_text, "sender_id": event.sender_id}
+            message_cache[key] = {
+                "text": new_text,
+                "sender_id": event.sender_id,
+                "sender_username": old.get("sender_username", "") if old else "",
+                "chat_id": int(event.chat_id) if event.chat_id is not None else None,
+                "message_id": message_id,
+                "date": str(getattr(event.message, "date", "")),
+            }
+
+    @client.on(events.Raw(types.UpdateMessageReactions))
+    async def reaction_handler(update):
+        current = live_account()
+        settings = account_settings(current)
+        if settings.get("paused") or not settings.get("reactions"):
+            return
+        recent = getattr(getattr(update, "reactions", None), "recent_reactions", None) or []
+        mine = [item for item in recent if getattr(item, "my", False)]
+        if not mine:
+            return
+        message = await client.get_messages(update.peer, ids=update.msg_id)
+        if not message:
+            return
+        if int(getattr(message, "chat_id", 0) or 0) == int(current.get("owner_id")):
+            return
+        username = await sender_username(message.sender_id)
+        if is_excluded(settings, "reactions", message.sender_id, username):
+            return
+        reaction = reaction_text(mine[-1].reaction)
+        key = (int(getattr(update, "msg_id", 0)), int(message.sender_id or 0), reaction)
+        now = time.monotonic()
+        if key in reported_reactions and now - reported_reactions[key] < 5:
+            return
+        reported_reactions[key] = now
+        media_path = None
+        if getattr(message, "media", None):
+            media_path = await message.download_media(file=ROOT / "account_media" / str(account.get("telegram_user_id")) / "reactions")
+        account["_event_caption"] = await event_caption(
+            int(getattr(message, "chat_id", 0) or 0), int(message.id), message.sender_id, message.date,
+            f"Event: reaction\nReaction: {reaction}\n\nMessage:\n{message.raw_text or '[media]'}",
+        )
+        account["_event_document"] = media_path
+        await send_account_output(application, account, "Reaction")
     record_action("userbot_handlers_registered", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
 
@@ -581,11 +656,91 @@ async def close_flow(context: ContextTypes.DEFAULT_TYPE, user_id: int, disconnec
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_control_owner(update.effective_user.id):
+        await update.effective_message.reply_text("This control bot is private.")
+        return
     account = get_account(update.effective_user.id)
     await update.effective_message.reply_text(
         control_account_text(account) if account else f"{APP_NAME}\n{APP_SIGNATURE}\n\nNo account connected.",
         reply_markup=main_menu(account),
     )
+
+
+def account_settings(account: dict) -> dict:
+    settings = account.setdefault("settings", {})
+    settings.setdefault("vvwatch", False)
+    settings.setdefault("anti_delete", False)
+    settings.setdefault("anti_edit", False)
+    settings.setdefault("reactions", False)
+    settings.setdefault("paused", False)
+    excluded = settings.setdefault("excluded_users", {})
+    for feature in ("vvwatch", "anti_delete", "anti_edit", "reactions"):
+        excluded.setdefault(feature, [])
+    return settings
+
+
+def main_menu(account: dict | None = None) -> InlineKeyboardMarkup:
+    if not account:
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("Connect Telegram account", callback_data="connect")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ])
+    settings = account_settings(account)
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("vvwatch", callback_data="feature:vvwatch")],
+        [InlineKeyboardButton("anti-delete", callback_data="feature:anti_delete")],
+        [InlineKeyboardButton("anti-edit", callback_data="feature:anti_edit")],
+        [InlineKeyboardButton("reactions", callback_data="feature:reactions")],
+        [InlineKeyboardButton("Help", callback_data="help")],
+        [InlineKeyboardButton("Ping", callback_data="ping")],
+        [InlineKeyboardButton("Runtime", callback_data="runtime")],
+        [InlineKeyboardButton("Resume account" if settings.get("paused") else "Pause account", callback_data="resume" if settings.get("paused") else "pause")],
+        [InlineKeyboardButton("Delete account", callback_data="delete")],
+        [InlineKeyboardButton("Main menu", callback_data="main")],
+    ])
+
+
+def control_feature_text(feature: str, enabled: bool) -> str:
+    details = {
+        "vvwatch": "Watches incoming view-once or expiring media and sends a copy here.",
+        "anti_delete": "Sends cached incoming message details here when a message is deleted.",
+        "anti_edit": "Sends the old and new message text here when an incoming message is edited.",
+        "reactions": "Sends reactions made by this account here, including reactions to media and view-once messages.",
+    }
+    return f"{feature.replace('_', '-')}\n\n{details[feature]}\n\nStatus: {'ON' if enabled else 'OFF'}"
+
+
+def control_feature_buttons(feature: str, enabled: bool) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("On" if not enabled else "On ✓", callback_data=f"feature_set:{feature}:on"),
+            InlineKeyboardButton("Off ✓" if not enabled else "Off", callback_data=f"feature_set:{feature}:off"),
+        ],
+        [InlineKeyboardButton("Exclude user", callback_data=f"exclude:{feature}")],
+        [InlineKeyboardButton("Main menu", callback_data="main")],
+    ])
+
+
+def control_help_buttons() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("vvwatch", callback_data="help:vvwatch")],
+        [InlineKeyboardButton("anti-delete", callback_data="help:anti_delete")],
+        [InlineKeyboardButton("anti-edit", callback_data="help:anti_edit")],
+        [InlineKeyboardButton("reactions", callback_data="help:reactions")],
+        [InlineKeyboardButton("help", callback_data="help:help")],
+        [InlineKeyboardButton("Main menu", callback_data="main")],
+    ])
+
+
+def control_help_text(feature: str | None = None) -> str:
+    details = {
+        "vvwatch": "vvwatch\nSends incoming view-once or expiring media to this control chat.",
+        "anti_delete": "anti-delete\nSends deleted incoming messages and cached media to this control chat.",
+        "anti_edit": "anti-edit\nSends the old and new text when an incoming message is edited.",
+        "reactions": "reactions\nSends reactions made by this account to this control chat.",
+        "help": "help\nShows the available account commands.",
+    }
+    return details[feature] if feature else f"{APP_NAME} commands\n\nSelect a command."
 
 
 async def edit_query_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
@@ -603,6 +758,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer()
     except (TimedOut, NetworkError):
         logger.info("Callback acknowledgement timed out for %s", user_id)
+    if not is_control_owner(user_id):
+        return
     if query.data == "connect":
         if get_account(user_id):
             await edit_query_message(query, "One account is already connected.", main_menu(get_account(user_id)))
@@ -619,6 +776,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ]),
         )
     elif query.data == "main":
+        context.application.bot_data["exclude_requests"].pop(user_id, None)
         await close_flow(context, user_id)
         account = get_account(user_id)
         await edit_query_message(
@@ -631,10 +789,20 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data.startswith("help:"):
         feature = query.data.split(":", 1)[1]
         await edit_query_message(query, control_help_text(feature), control_feature_buttons(feature, bool(account_settings(get_account(user_id) or {}).get(feature, False))) if feature != "help" else control_help_buttons())
+    elif query.data.startswith("exclude:"):
+        feature = query.data.split(":", 1)[1]
+        if feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"} or not get_account(user_id):
+            await edit_query_message(query, "No connected account.", main_menu(get_account(user_id)))
+        else:
+            context.application.bot_data["exclude_requests"][user_id] = feature
+            await edit_query_message(query, f"Send the username to exclude for {feature}.\nExample: @username", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                [InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
     elif query.data.startswith("feature:"):
         feature = query.data.split(":", 1)[1]
         account = get_account(user_id)
-        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"}:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
             enabled = bool(account_settings(account).get(feature))
@@ -642,7 +810,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data.startswith("feature_set:"):
         _, feature, state = query.data.split(":", 2)
         account = get_account(user_id)
-        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"}:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
             enabled = state == "on"
@@ -723,6 +891,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data == "runtime":
         await edit_query_message(query, f"Runtime: {format_runtime(time.monotonic() - START_TIME)}", main_menu(get_account(user_id)))
     elif query.data == "cancel":
+        context.application.bot_data["exclude_requests"].pop(user_id, None)
         record_action("login_cancelled", user_id)
         await close_flow(context, user_id)
         await edit_query_message(query, "Login cancelled.", main_menu(get_account(user_id)))
@@ -730,6 +899,24 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
+    if not is_control_owner(user_id):
+        await update.effective_message.reply_text("This control bot is private.")
+        return
+    exclude_feature = context.application.bot_data["exclude_requests"].get(user_id)
+    if exclude_feature:
+        username = (update.effective_message.text or "").strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-zA-Z0-9_]{3,32}", username):
+            await update.effective_message.reply_text("Send a valid Telegram username, for example @username.")
+            return
+        account = get_account(user_id)
+        settings = account_settings(account)
+        excluded = settings["excluded_users"].setdefault(exclude_feature, [])
+        if username not in excluded:
+            excluded.append(username)
+            save_account_settings(account, excluded_users=settings["excluded_users"])
+        context.application.bot_data["exclude_requests"].pop(user_id, None)
+        await update.effective_message.reply_text(f"@{username} excluded from {exclude_feature}.", reply_markup=main_menu(account))
+        return
     flow: LoginFlow | None = context.application.bot_data["flows"].get(user_id)
     if not flow:
         await update.effective_message.reply_text("Use /start to open the account menu.", reply_markup=main_menu(get_account(user_id)))
@@ -781,15 +968,17 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             flow.phone_code_hash = sent.phone_code_hash
             flow.step = "code"
             await update.effective_message.reply_text(
-                "Send the code exactly as Telegram shows it, including spaces.\n"
-                "Do not add or remove spaces."
+                "Send the code you received in your Telegram account.\n"
+                "Add a space after every number.\n\n"
+                "Example: 21345 → 2 1 3 4 5\n\n"
+                "Failure to do this might spoil the login process."
             )
             return
 
         if flow.step == "code":
             if not re.fullmatch(r"[0-9 ]+", text):
                 raise ValueError("Send the login code as numbers.")
-            code = text
+            code = " ".join(text.replace(" ", ""))
             try:
                 await flow.client.sign_in(phone=flow.phone, code=code, phone_code_hash=flow.phone_code_hash)
             except errors.SessionPasswordNeededError:
@@ -909,6 +1098,7 @@ def build_application() -> Application:
     app.bot_data["account_clients"] = {}
     app.bot_data["account_client_tasks"] = {}
     app.bot_data["media_cache_tasks"] = {}
+    app.bot_data["exclude_requests"] = {}
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))

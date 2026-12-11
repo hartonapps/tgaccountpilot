@@ -5,6 +5,9 @@ APP_AUTHOR = "happiness"
 APP_AUTHOR_USERNAME = "@emxworld"
 APP_SIGNATURE = f"by {APP_AUTHOR} ({APP_AUTHOR_USERNAME})"
 
+# Set this to the owner's numeric Telegram user ID before distributing the bot.
+CONTROL_OWNER_ID = 0
+
 MAX_ACCOUNTS_PER_BOT_USER = 1
 
 # Edit these values before starting the bot. Public usernames may include @ or https://t.me/.

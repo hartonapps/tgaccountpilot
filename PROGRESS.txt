@@ -49,7 +49,12 @@ Current architecture
 - Anti-delete media cache now expires automatically after 24 hours when the message was not deleted.
 - Deduplicated delete updates from Telegram's normal and raw private-delete events.
 - View-once media already extracted by `vvwatch` is excluded from later deletion alerts.
-- Event captions now include chat, username, ID, type, message link, sender, date, and a name hashtag.
+- Event captions now use readable sections with chat, username, ID, type, message link, sender, date, and message text; hashtags were removed.
+- Added owner-only control-bot access through `CONTROL_OWNER_ID`, with automatic protection for an existing connected owner when the setting is zero.
+- Control-bot chat activity is ignored by the userbot, preventing panel edits/deletes from becoming account events.
+- Added per-feature excluded-user controls and a reaction monitor with its own On/Off and exclusion settings.
+- Activity-log writes are disabled; `record_action` is now a no-op.
+- Deleted-message cache entries are removed immediately after successful recovery delivery.
 
 How to run
 ----------
