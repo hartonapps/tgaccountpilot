@@ -41,6 +41,12 @@ Current architecture
 - Saved Messages receives only a fresh welcome message with the control-bot link; extracted media and detected account events are delivered only through the bot.
 - Fixed inline callbacks for image-based control panels by editing captions instead of attempting to edit nonexistent message text.
 - Configured `WELCOME_IMAGE_URL` is included in the Saved Messages welcome message.
+- Matched the old userbot lifecycle with `client.start()` and a persistent `run_until_disconnected()` task so handlers remain active during bot polling.
+- Strengthened view-once TTL detection and delete/edit cache lookup, with retries for temporary control-bot network failures.
+- Feature toggles now take effect immediately because event handlers read current persisted settings instead of stale startup copies.
+- Event notifications are button-free and include the sender username plus a name-based hashtag.
+- Anti-delete now downloads incoming media immediately into a per-account cache, allowing deleted photos, voice notes, videos, and view-once media to be sent through the bot after deletion.
+- Anti-delete media cache now expires automatically after 24 hours when the message was not deleted.
 
 How to run
 ----------

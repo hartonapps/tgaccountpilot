@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -37,6 +38,7 @@ ENV_FILE = ROOT / ".env"
 ACTIVITY_LOG = ROOT / "activity_log.json"
 logger = logging.getLogger(APP_NAME.lower().replace(" ", "-"))
 START_TIME = time.monotonic()
+MEDIA_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 
 @dataclass
@@ -169,18 +171,29 @@ async def send_account_output(
 ) -> None:
     """Deliver extracted account output only to the control bot chat."""
     chat_id = account.get("owner_id")
-    try:
-        if document is not None:
-            await application.bot.send_document(
-                chat_id=chat_id,
-                document=document,
-                caption=text,
-                reply_markup=main_menu(account),
-            )
-        else:
-            await application.bot.send_message(chat_id=chat_id, text=text, reply_markup=main_menu(account))
-    except Exception as exc:
-        record_action("bot_output_failed", account.get("owner_id"), error=exc.__class__.__name__)
+    event_details = account.pop("_event_sender_details", "")
+    document = document or account.pop("_event_document", None)
+    if event_details:
+        text = f"{event_details}\n{text}"
+    for attempt in range(3):
+        try:
+            if document is not None:
+                await application.bot.send_document(
+                    chat_id=chat_id,
+                    document=document,
+                    caption=text,
+                )
+            else:
+                await application.bot.send_message(chat_id=chat_id, text=text)
+            break
+        except (NetworkError, TimedOut) as exc:
+            if attempt == 2:
+                record_action("bot_output_failed", account.get("owner_id"), error=exc.__class__.__name__)
+            else:
+                await asyncio.sleep(1)
+        except Exception as exc:
+            record_action("bot_output_failed", account.get("owner_id"), error=exc.__class__.__name__)
+            break
 
 
 async def send_control_setup(application: Application, client: TelegramClient, account: dict) -> None:
@@ -293,33 +306,89 @@ def control_account_text(account: dict) -> str:
     return f"{APP_NAME}\n{APP_SIGNATURE}\n\nAccount: {name}\nStatus: {'PAUSED' if settings.get('paused') else 'ACTIVE'}"
 
 
+def is_expiring_or_view_once(message) -> bool:
+    """Recognize Telegram's view-once/TTL flags across media variants."""
+    if getattr(message, "ttl_period", None) is not None:
+        return True
+    media = getattr(message, "media", None)
+    if not media:
+        return False
+    if getattr(media, "ttl_seconds", None) is not None:
+        return True
+    for nested in (getattr(media, "photo", None), getattr(media, "document", None)):
+        if getattr(nested, "ttl_seconds", None) is not None:
+            return True
+    return False
+
+
+async def cleanup_media_cache(account: dict) -> None:
+    cache_root = ROOT / "account_media" / str(account.get("telegram_user_id")) / "deleted_cache"
+    while True:
+        try:
+            cutoff = time.time() - MEDIA_CACHE_TTL_SECONDS
+            if cache_root.exists():
+                for path in cache_root.rglob("*"):
+                    if path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink(missing_ok=True)
+        except Exception as exc:
+            record_action("anti_delete_cache_cleanup_failed", account.get("owner_id"), error=exc.__class__.__name__)
+        await asyncio.sleep(3600)
+
+
 async def register_account_handlers(client: TelegramClient, account: dict, application: Application) -> None:
     account_settings(account)
     message_cache: dict[tuple[int, int], dict[str, object]] = {}
     private_cache: dict[int, dict[str, object]] = {}
 
+    async def sender_details(sender_id: int | None) -> str:
+        if not sender_id:
+            return "Username: unavailable\n#Unknown"
+        name = str(sender_id)
+        username = "unavailable"
+        try:
+            sender = await client.get_entity(sender_id)
+            name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)])) or name
+            username = getattr(sender, "username", None) or "unavailable"
+        except Exception:
+            pass
+        hashtag = re.sub(r"[^A-Za-z0-9_]", "", name.replace(" ", "_")) or f"User{sender_id}"
+        return f"Username: @{username}\n#{hashtag}"
+
+    def live_account() -> dict:
+        return get_account(account.get("owner_id")) or account
+
     @client.on(events.NewMessage(incoming=True))
     async def account_message_handler(event):
         msg = event.message
-        if account_settings(account).get("paused"):
+        current = live_account()
+        if account_settings(current).get("paused"):
             return
-        message_cache[(int(event.chat_id), int(msg.id))] = {
+        settings = account_settings(current)
+        cached_message = {
             "text": msg.raw_text or "",
             "sender_id": event.sender_id,
         }
+        media = getattr(msg, "media", None)
+        if settings.get("anti_delete") and media:
+            try:
+                cache_dir = ROOT / "account_media" / str(account.get("telegram_user_id")) / "deleted_cache"
+                cached_path = await msg.download_media(file=cache_dir)
+                if cached_path:
+                    cached_message["media_path"] = str(cached_path)
+            except Exception as exc:
+                record_action("anti_delete_media_cache_failed", current.get("owner_id"), error=exc.__class__.__name__)
+        message_cache[(int(event.chat_id), int(msg.id))] = cached_message
         if event.is_private:
             private_cache[int(msg.id)] = {
                 "chat_id": int(event.chat_id),
-                "text": msg.raw_text or "",
-                "sender_id": event.sender_id,
+                **cached_message,
             }
-        settings = account_settings(account)
-        media = getattr(msg, "media", None)
-        is_expiring = bool(getattr(msg, "ttl_period", None) or getattr(media, "ttl_seconds", None))
+        is_expiring = is_expiring_or_view_once(msg)
         if settings.get("vvwatch") and media and is_expiring:
             try:
-                saved_path = await msg.download_media(file=ROOT / "account_media" / str(account.get("telegram_user_id")))
+                saved_path = cached_message.get("media_path") or await msg.download_media(file=ROOT / "account_media" / str(account.get("telegram_user_id")))
                 if saved_path:
+                    account["_event_sender_details"] = await sender_details(event.sender_id)
                     await send_account_output(application, account, "👁 vvwatch saved incoming expiring media.", document=saved_path)
                     record_action("vvwatch_saved_media", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
             except Exception as exc:
@@ -327,36 +396,55 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
 
     @client.on(events.MessageDeleted())
     async def deleted_handler(event):
-        if account_settings(account).get("paused") or not account_settings(account).get("anti_delete"):
+        current = live_account()
+        if account_settings(current).get("paused") or not account_settings(current).get("anti_delete"):
             return
         for message_id in event.deleted_ids:
             chat_id = getattr(event, "chat_id", None)
             cached = message_cache.get((int(chat_id), int(message_id))) if chat_id is not None else None
+            if cached is None and chat_id is None:
+                cached = next(
+                    (item for (cached_chat, cached_id), item in message_cache.items() if cached_id == int(message_id)),
+                    None,
+                )
             if cached:
+                account["_event_sender_details"] = await sender_details(cached.get("sender_id"))
+                account["_event_document"] = cached.get("media_path")
                 await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
                 record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
     @client.on(events.Raw(types.UpdateDeleteMessages))
     async def private_deleted_handler(update):
-        if account_settings(account).get("paused") or not account_settings(account).get("anti_delete"):
+        current = live_account()
+        if account_settings(current).get("paused") or not account_settings(current).get("anti_delete"):
             return
         for message_id in getattr(update, "messages", []) or []:
             cached = private_cache.get(int(message_id))
             if cached:
+                account["_event_sender_details"] = await sender_details(cached.get("sender_id"))
+                account["_event_document"] = cached.get("media_path")
                 await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
                 record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
     @client.on(events.MessageEdited(incoming=True))
     async def edited_handler(event):
-        if account_settings(account).get("paused") or not account_settings(account).get("anti_edit"):
+        current = live_account()
+        if account_settings(current).get("paused") or not account_settings(current).get("anti_edit"):
             return
-        key = (int(event.chat_id), int(event.message.id))
-        old = message_cache.get(key)
+        message_id = int(event.message.id)
+        key = (int(event.chat_id), message_id) if event.chat_id is not None else None
+        old = message_cache.get(key) if key else next(
+            (item for (cached_chat, cached_id), item in message_cache.items() if cached_id == message_id),
+            None,
+        )
         new_text = event.raw_text or ""
         if old and old.get("text") != new_text:
+            account["_event_sender_details"] = await sender_details(event.sender_id)
             await send_account_output(application, account, f"✏️ Edited message\nOld: {old.get('text') or '[media]'}\nNew: {new_text}")
             record_action("anti_edit_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
-        message_cache[key] = {"text": new_text, "sender_id": event.sender_id}
+        if key:
+            message_cache[key] = {"text": new_text, "sender_id": event.sender_id}
+    record_action("userbot_handlers_registered", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
 
 async def setup_account_client(client: TelegramClient, account: dict, application: Application, send_menu: bool = False) -> None:
@@ -369,23 +457,33 @@ async def setup_account_client(client: TelegramClient, account: dict, applicatio
 
 async def start_account_clients(application: Application) -> None:
     clients = application.bot_data.setdefault("account_clients", {})
+    client_tasks = application.bot_data.setdefault("account_client_tasks", {})
+    cache_tasks = application.bot_data.setdefault("media_cache_tasks", {})
     accounts = load_accounts()
     persist_accounts(accounts)
     for account in accounts:
         try:
             client = TelegramClient(StringSession(account["session"]), account["api_id"], account["api_hash"])
-            await client.connect()
+            await client.start()
             if not await client.is_user_authorized():
                 await client.disconnect()
                 continue
             await setup_account_client(client, account, application, send_menu=True)
             clients[account_key(account)] = client
+            client_tasks[account_key(account)] = asyncio.create_task(client.run_until_disconnected())
+            cache_tasks[account_key(account)] = asyncio.create_task(cleanup_media_cache(account))
+            record_action("userbot_started", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
         except Exception as exc:
             logger.info("Could not restore account client: %s", exc)
             record_action("account_restore_failed", account.get("owner_id"), error=exc.__class__.__name__)
 
 
 async def stop_account_clients(application: Application) -> None:
+    for task in [
+        *application.bot_data.get("account_client_tasks", {}).values(),
+        *application.bot_data.get("media_cache_tasks", {}).values(),
+    ]:
+        task.cancel()
     for client in application.bot_data.get("account_clients", {}).values():
         try:
             await client.disconnect()
@@ -500,7 +598,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not account:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
-            client = context.application.bot_data.get("account_clients", {}).pop(account_key(account), None)
+            key = account_key(account)
+            task = context.application.bot_data.get("account_client_tasks", {}).pop(key, None)
+            if task:
+                task.cancel()
+            cache_task = context.application.bot_data.get("media_cache_tasks", {}).pop(key, None)
+            if cache_task:
+                cache_task.cancel()
+            client = context.application.bot_data.get("account_clients", {}).pop(key, None)
             if client:
                 await client.disconnect()
             persist_accounts([item for item in load_accounts() if account_key(item) != account_key(account)])
@@ -518,7 +623,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             try:
                 if not client:
                     client = TelegramClient(StringSession(account["session"]), account["api_id"], account["api_hash"])
-                    await client.connect()
+                    await client.start()
                     temporary = True
                 started = time.perf_counter()
                 me = await client.get_me()
@@ -686,7 +791,14 @@ async def finish_login(
     except Exception as exc:
         logger.info("Account setup completed with feature setup error: %s", exc)
         record_action("account_setup_failed", owner_id, error=exc.__class__.__name__)
-    context.application.bot_data.setdefault("account_clients", {})[account_key(account)] = flow.client
+    key = account_key(account)
+    context.application.bot_data.setdefault("account_clients", {})[key] = flow.client
+    context.application.bot_data.setdefault("account_client_tasks", {})[key] = asyncio.create_task(
+        flow.client.run_until_disconnected()
+    )
+    context.application.bot_data.setdefault("media_cache_tasks", {})[key] = asyncio.create_task(
+        cleanup_media_cache(account)
+    )
     await close_flow(context, owner_id, disconnect=False)
     await update.effective_message.reply_text(
         f"✅ {APP_NAME} connected {me.first_name or me.username or me.id}.\n"
@@ -716,6 +828,8 @@ def build_application() -> Application:
     )
     app.bot_data["flows"] = {}
     app.bot_data["account_clients"] = {}
+    app.bot_data["account_client_tasks"] = {}
+    app.bot_data["media_cache_tasks"] = {}
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))
