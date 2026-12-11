@@ -47,6 +47,9 @@ Current architecture
 - Event notifications are button-free and include the sender username plus a name-based hashtag.
 - Anti-delete now downloads incoming media immediately into a per-account cache, allowing deleted photos, voice notes, videos, and view-once media to be sent through the bot after deletion.
 - Anti-delete media cache now expires automatically after 24 hours when the message was not deleted.
+- Deduplicated delete updates from Telegram's normal and raw private-delete events.
+- View-once media already extracted by `vvwatch` is excluded from later deletion alerts.
+- Event captions now include chat, username, ID, type, message link, sender, date, and a name hashtag.
 
 How to run
 ----------

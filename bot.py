@@ -172,7 +172,10 @@ async def send_account_output(
     """Deliver extracted account output only to the control bot chat."""
     chat_id = account.get("owner_id")
     event_details = account.pop("_event_sender_details", "")
+    custom_caption = account.pop("_event_caption", "")
     document = document or account.pop("_event_document", None)
+    if custom_caption:
+        text = custom_caption
     if event_details:
         text = f"{event_details}\n{text}"
     for attempt in range(3):
@@ -339,6 +342,7 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
     account_settings(account)
     message_cache: dict[tuple[int, int], dict[str, object]] = {}
     private_cache: dict[int, dict[str, object]] = {}
+    reported_deletes: dict[tuple[int, int], float] = {}
 
     async def sender_details(sender_id: int | None) -> str:
         if not sender_id:
@@ -357,6 +361,56 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
     def live_account() -> dict:
         return get_account(account.get("owner_id")) or account
 
+    async def event_caption(chat_id: int | None, message_id: int, sender_id: int | None, date=None, suffix: str = "") -> str:
+        chat_name = "Unknown chat"
+        chat_username = None
+        chat_type = "Unknown"
+        if chat_id is not None:
+            try:
+                chat = await client.get_entity(chat_id)
+                chat_name = getattr(chat, "title", None) or " ".join(filter(None, [getattr(chat, "first_name", None), getattr(chat, "last_name", None)])) or str(chat_id)
+                chat_username = getattr(chat, "username", None)
+                chat_type = chat.__class__.__name__
+            except Exception:
+                pass
+        sender_name = str(sender_id or "Unknown")
+        sender_username = None
+        if sender_id:
+            try:
+                sender = await client.get_entity(sender_id)
+                sender_name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)])) or sender_name
+                sender_username = getattr(sender, "username", None)
+            except Exception:
+                pass
+        hashtag = re.sub(r"[^A-Za-z0-9_]", "", sender_name.replace(" ", "_")) or f"User{sender_id or 'unknown'}"
+        lines = [
+            f"Chat: {chat_name}",
+            f"Username: @{chat_username}" if chat_username else "Username: -",
+            f"Chat ID: {chat_id or '-'}",
+            f"Type: {chat_type}",
+        ]
+        if chat_username:
+            lines.append(f"Link: https://t.me/{chat_username}/{message_id}")
+        lines.extend([
+            f"From: {sender_name}" + (f" (@{sender_username})" if sender_username else ""),
+            f"From ID: {sender_id or '-'}",
+            f"Date: {date or '-'}",
+            f"hashtag: #{hashtag.lower()}",
+        ])
+        if suffix:
+            lines.append(suffix)
+        return "\n".join(lines)
+
+    def claim_delete(chat_id: int | None, message_id: int) -> bool:
+        now = time.monotonic()
+        key = (int(chat_id or 0), int(message_id))
+        previous = reported_deletes.get(key)
+        reported_deletes[key] = now
+        for old_key, timestamp in list(reported_deletes.items()):
+            if now - timestamp > 30:
+                reported_deletes.pop(old_key, None)
+        return previous is None or now - previous > 5
+
     @client.on(events.NewMessage(incoming=True))
     async def account_message_handler(event):
         msg = event.message
@@ -367,8 +421,14 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
         cached_message = {
             "text": msg.raw_text or "",
             "sender_id": event.sender_id,
+            "chat_id": int(event.chat_id),
+            "message_id": int(msg.id),
+            "date": str(msg.date),
         }
         media = getattr(msg, "media", None)
+        is_expiring = is_expiring_or_view_once(msg)
+        if settings.get("vvwatch") and is_expiring:
+            cached_message["suppress_delete"] = True
         if settings.get("anti_delete") and media:
             try:
                 cache_dir = ROOT / "account_media" / str(account.get("telegram_user_id")) / "deleted_cache"
@@ -383,12 +443,14 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
                 "chat_id": int(event.chat_id),
                 **cached_message,
             }
-        is_expiring = is_expiring_or_view_once(msg)
         if settings.get("vvwatch") and media and is_expiring:
             try:
                 saved_path = cached_message.get("media_path") or await msg.download_media(file=ROOT / "account_media" / str(account.get("telegram_user_id")))
                 if saved_path:
                     account["_event_sender_details"] = await sender_details(event.sender_id)
+                    account["_event_caption"] = await event_caption(
+                        int(event.chat_id), int(msg.id), event.sender_id, msg.date, "Event: view-once/expiring media"
+                    )
                     await send_account_output(application, account, "👁 vvwatch saved incoming expiring media.", document=saved_path)
                     record_action("vvwatch_saved_media", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
             except Exception as exc:
@@ -408,8 +470,13 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
                     None,
                 )
             if cached:
+                if cached.get("suppress_delete") or not claim_delete(cached.get("chat_id"), int(message_id)):
+                    continue
                 account["_event_sender_details"] = await sender_details(cached.get("sender_id"))
                 account["_event_document"] = cached.get("media_path")
+                account["_event_caption"] = await event_caption(
+                    cached.get("chat_id"), int(cached.get("message_id", message_id)), cached.get("sender_id"), cached.get("date"), "Event: deleted message"
+                )
                 await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
                 record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
@@ -421,8 +488,13 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
         for message_id in getattr(update, "messages", []) or []:
             cached = private_cache.get(int(message_id))
             if cached:
+                if cached.get("suppress_delete") or not claim_delete(cached.get("chat_id"), int(message_id)):
+                    continue
                 account["_event_sender_details"] = await sender_details(cached.get("sender_id"))
                 account["_event_document"] = cached.get("media_path")
+                account["_event_caption"] = await event_caption(
+                    cached.get("chat_id"), int(cached.get("message_id", message_id)), cached.get("sender_id"), cached.get("date"), "Event: deleted message"
+                )
                 await send_account_output(application, account, f"🗑 Deleted message\nFrom: {cached.get('sender_id')}\nText: {cached.get('text') or '[media]'}")
                 record_action("anti_delete_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
 
@@ -440,6 +512,13 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
         new_text = event.raw_text or ""
         if old and old.get("text") != new_text:
             account["_event_sender_details"] = await sender_details(event.sender_id)
+            account["_event_caption"] = await event_caption(
+                int(event.chat_id) if event.chat_id is not None else None,
+                message_id,
+                event.sender_id,
+                getattr(event.message, "date", None),
+                f"Event: edited message\nOld: {old.get('text') or '[media]'}\nNew: {new_text}",
+            )
             await send_account_output(application, account, f"✏️ Edited message\nOld: {old.get('text') or '[media]'}\nNew: {new_text}")
             record_action("anti_edit_saved", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
         if key:
