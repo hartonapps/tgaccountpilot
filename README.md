@@ -30,6 +30,8 @@ Open the bot in Telegram and press **Connect Telegram account**. The bot collect
 
 Connected account sessions and API details are stored in `.env` so they survive restarts. Each bot user can connect exactly one Telegram account. Keep `.env` private and never commit it.
 
-The bot control panel currently controls `vvwatch`, `anti-delete`, `anti-edit`, reactions, `help`, `ping`, `runtime`, pause/resume, exclusions, and confirmed account deletion. The monitoring features are off by default. The connected userbot remains active while the process runs; feature output is sent only to the bot chat. A fresh welcome message containing the control-bot link is sent to Saved Messages on every bot startup; if `WELCOME_IMAGE_URL` is set, it includes that image.
+The bot control panel currently controls `vvwatch`, `anti-delete`, `anti-edit`, reactions, `help`, `ping`, and `runtime`. Pause/resume and confirmed account deletion are grouped under **Settings**. Feature controls update immediately without restarting. Each feature has excluded-user management, including a list and remove/add-back actions. Settings also provides media-cache chat exclusions so media from busy chats is not downloaded; cached files are cleaned after 24 hours.
+
+The connected userbot remains active while the process runs; feature output is sent only to the bot chat. A fresh welcome message containing the control-bot link is sent to Saved Messages on every bot startup; if `WELCOME_IMAGE_URL` is set, it includes that image. Account activity logging to `activity_log.json` is disabled.
 
 The connected account can be paused/resumed or deleted from the same control panel. Deletion requires confirmation and removes its saved session from `.env`; a paused account has no active feature handlers and cannot be pinged until resumed.
