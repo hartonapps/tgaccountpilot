@@ -351,11 +351,59 @@ async def fetch_website_screenshot(url: str, device: str) -> bytes:
     """Fetch a rendered screenshot without installing or running a browser."""
     width = SCREENSHOT_DEVICE_WIDTHS[device]
     encoded_url = quote(url, safe="")
-    screenshot_url = f"https://image.thum.io/get/noanimate/width/{width}/?url={encoded_url}"
+    screenshot_url = f"https://image.thum.io/get/noanimate/wait/3/viewportWidth/{width}/width/{width}/?url={encoded_url}"
     async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
         response = await client.get(screenshot_url)
         response.raise_for_status()
         return response.content
+
+
+def download_with_ytdlp(url: str, output_dir: str, progress: dict) -> str:
+    """Download one media item, rejecting videos longer than 15 minutes."""
+    import yt_dlp
+
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+
+    def progress_hook(data: dict) -> None:
+        status = data.get("status")
+        if status == "downloading":
+            progress.update({
+                "status": "downloading",
+                "percent": data.get("_percent_str", "0%"),
+                "speed": data.get("_speed_str", "-"),
+                "eta": data.get("_eta_str", "-"),
+            })
+        elif status == "finished":
+            progress.update({"status": "processing", "percent": "100%", "speed": "-", "eta": "-"})
+
+    def duration_filter(info: dict, *, incomplete: bool = False):
+        duration = info.get("duration")
+        if duration is not None and duration > 15 * 60:
+            return "Videos longer than 15 minutes are not supported."
+        return None
+
+    options = {
+        "format": "best[height<=720][ext=mp4]/best[height<=720]/best",
+        "outtmpl": str(Path(output_dir) / "%(title).80s [%(id)s].%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "restrictfilenames": True,
+        "merge_output_format": "mp4",
+        "progress_hooks": [progress_hook],
+        "match_filter": duration_filter,
+    }
+    with yt_dlp.YoutubeDL(options) as downloader:
+        info = downloader.extract_info(url, download=True)
+        selected = downloader.prepare_filename(info)
+        path = Path(selected)
+        if not path.exists():
+            candidates = sorted(Path(output_dir).glob("*"), key=lambda item: item.stat().st_mtime, reverse=True)
+            if not candidates:
+                raise FileNotFoundError("Download completed without an output file.")
+            path = candidates[0]
+    progress["status"] = "finished"
+    return str(path)
 
 
 async def register_account_handlers(client: TelegramClient, account: dict, application: Application) -> None:
@@ -756,11 +804,13 @@ def account_settings(account: dict) -> dict:
     settings.setdefault("vvwatch", False)
     settings.setdefault("anti_delete", False)
     settings.setdefault("anti_edit", False)
-    settings.setdefault("reactions", False)
+    # Reactions were removed from the pilot because Telegram updates are not
+    # reliable enough for the required behavior.
+    settings["reactions"] = False
     settings.setdefault("paused", False)
     settings.setdefault("excluded_chats", [])
     excluded = settings.setdefault("excluded_users", {})
-    for feature in ("vvwatch", "anti_delete", "anti_edit", "reactions"):
+    for feature in ("vvwatch", "anti_delete", "anti_edit"):
         excluded.setdefault(feature, [])
     return settings
 
@@ -774,9 +824,10 @@ def main_menu(account: dict | None = None) -> InlineKeyboardMarkup:
     settings = account_settings(account)
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("vvwatch", callback_data="feature:vvwatch"), InlineKeyboardButton("anti-delete", callback_data="feature:anti_delete")],
-        [InlineKeyboardButton("anti-edit", callback_data="feature:anti_edit"), InlineKeyboardButton("reactions", callback_data="feature:reactions")],
+        [InlineKeyboardButton("anti-edit", callback_data="feature:anti_edit")],
         [InlineKeyboardButton("Ping", callback_data="ping"), InlineKeyboardButton("Runtime", callback_data="runtime")],
-        [InlineKeyboardButton("Screenshot", callback_data="screenshot"), InlineKeyboardButton("Settings", callback_data="settings")],
+        [InlineKeyboardButton("Screenshot", callback_data="screenshot"), InlineKeyboardButton("Download", callback_data="download")],
+        [InlineKeyboardButton("Settings", callback_data="settings")],
         [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
     ])
 
@@ -786,7 +837,6 @@ def control_feature_text(feature: str, enabled: bool) -> str:
         "vvwatch": "Watches incoming view-once or expiring media and sends a copy here.",
         "anti_delete": "Sends cached incoming message details here when a message is deleted.",
         "anti_edit": "Sends the old and new message text here when an incoming message is edited.",
-        "reactions": "Sends reactions made by this account here, including reactions to media and view-once messages.",
     }
     return f"{feature.replace('_', '-')}\n\n{details[feature]}\n\nStatus: {'ON' if enabled else 'OFF'}"
 
@@ -807,7 +857,7 @@ def control_help_buttons() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("vvwatch", callback_data="help:vvwatch")],
         [InlineKeyboardButton("anti-delete", callback_data="help:anti_delete")],
         [InlineKeyboardButton("anti-edit", callback_data="help:anti_edit")],
-        [InlineKeyboardButton("reactions", callback_data="help:reactions")],
+        [InlineKeyboardButton("Screenshot", callback_data="help:screenshot"), InlineKeyboardButton("Download", callback_data="help:download")],
         [InlineKeyboardButton("help", callback_data="help:help")],
         [InlineKeyboardButton("Main menu", callback_data="main")],
     ])
@@ -818,10 +868,19 @@ def control_help_text(feature: str | None = None) -> str:
         "vvwatch": "vvwatch\nSends incoming view-once or expiring media to this control chat.",
         "anti_delete": "anti-delete\nSends deleted incoming messages and cached media to this control chat.",
         "anti_edit": "anti-edit\nSends the old and new text when an incoming message is edited.",
-        "reactions": "reactions\nSends reactions made by this account to this control chat.",
+        "screenshot": "Screenshot\nChoose Phone, Tablet, or Laptop, then send a website link with or without https://. The bot returns a rendered image.",
+        "download": "Download\nSend a supported media URL. Videos are limited to 15 minutes. After downloading, use Send to user to upload it as a new message through the connected account.",
         "help": "help\nShows the available account commands.",
     }
     return details[feature] if feature else f"{APP_NAME} commands\n\nSelect a command."
+
+
+def control_help_detail_buttons(feature: str) -> InlineKeyboardMarkup:
+    action = "screenshot" if feature == "screenshot" else "download"
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Open command", callback_data=action)],
+        [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
+    ])
 
 
 async def edit_query_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
@@ -856,6 +915,26 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
             ]),
         )
+    elif query.data == "download":
+        context.application.bot_data["download_requests"][user_id] = True
+        await edit_query_message(query, "Send a video or media link. Maximum length: 15 minutes.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Cancel", callback_data="cancel")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif query.data == "download_send_to":
+        if user_id not in context.application.bot_data.get("download_results", {}):
+            await edit_query_message(query, "Download is no longer available.", main_menu(get_account(user_id)))
+        else:
+            context.application.bot_data["send_to_requests"][user_id] = True
+            await edit_query_message(query, "Send the recipient username, for example @username.", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                [InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
+    elif query.data == "download_done":
+        result = context.application.bot_data["download_results"].pop(user_id, None)
+        if result:
+            Path(result).unlink(missing_ok=True)
+        await edit_query_message(query, "Done.", main_menu(get_account(user_id)))
     elif query.data == "screenshot":
         await edit_query_message(query, "What device type do you want to screenshot in?", InlineKeyboardMarkup([
             [InlineKeyboardButton("Tablet", callback_data="screenshot_device:tablet"), InlineKeyboardButton("Phone", callback_data="screenshot_device:phone")],
@@ -918,6 +997,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.bot_data["exclude_requests"].pop(user_id, None)
         context.application.bot_data["chat_requests"].pop(user_id, None)
         context.application.bot_data["screenshot_requests"].pop(user_id, None)
+        context.application.bot_data["download_requests"].pop(user_id, None)
+        context.application.bot_data["send_to_requests"].pop(user_id, None)
         await close_flow(context, user_id)
         account = get_account(user_id)
         await edit_query_message(
@@ -929,10 +1010,13 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await edit_query_message(query, control_help_text(), control_help_buttons())
     elif query.data.startswith("help:"):
         feature = query.data.split(":", 1)[1]
-        await edit_query_message(query, control_help_text(feature), control_feature_buttons(feature, bool(account_settings(get_account(user_id) or {}).get(feature, False))) if feature != "help" else control_help_buttons())
+        if feature in {"screenshot", "download"}:
+            await edit_query_message(query, control_help_text(feature), control_help_detail_buttons(feature))
+        else:
+            await edit_query_message(query, control_help_text(feature), control_feature_buttons(feature, bool(account_settings(get_account(user_id) or {}).get(feature, False))) if feature != "help" else control_help_buttons())
     elif query.data.startswith("exclude:"):
         feature = query.data.split(":", 1)[1]
-        if feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"} or not get_account(user_id):
+        if feature not in {"vvwatch", "anti_delete", "anti_edit"} or not get_account(user_id):
             await edit_query_message(query, "No connected account.", main_menu(get_account(user_id)))
         else:
             context.application.bot_data["exclude_requests"][user_id] = feature
@@ -943,7 +1027,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data.startswith("excluded:"):
         feature = query.data.split(":", 1)[1]
         account = get_account(user_id)
-        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"}:
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
             await edit_query_message(query, "No connected account.", main_menu(account))
         else:
             users = account_settings(account).get("excluded_users", {}).get(feature, [])
@@ -963,7 +1047,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data.startswith("feature:"):
         feature = query.data.split(":", 1)[1]
         account = get_account(user_id)
-        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"}:
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
             enabled = bool(account_settings(account).get(feature))
@@ -971,7 +1055,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data.startswith("feature_set:"):
         _, feature, state = query.data.split(":", 2)
         account = get_account(user_id)
-        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit", "reactions"}:
+        if not account or feature not in {"vvwatch", "anti_delete", "anti_edit"}:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
             enabled = state == "on"
@@ -1036,9 +1120,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 started = time.perf_counter()
                 me = await client.get_me()
                 latency_ms = (time.perf_counter() - started) * 1000
+                ping_text = f"Ping: {latency_ms:.0f} ms"
+                try:
+                    await client.send_message("me", ping_text)
+                except Exception as exc:
+                    logger.info("Could not save ping result: %s", exc)
                 await context.bot.send_message(
                     user_id,
-                    f"Ping: {latency_ms:.0f} ms",
+                    ping_text,
                     reply_markup=main_menu(account),
                 )
                 record_action("ping_saved", user_id, telegram_user_id=me.id, latency_ms=round(latency_ms))
@@ -1055,6 +1144,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.bot_data["exclude_requests"].pop(user_id, None)
         context.application.bot_data["chat_requests"].pop(user_id, None)
         context.application.bot_data["screenshot_requests"].pop(user_id, None)
+        context.application.bot_data["download_requests"].pop(user_id, None)
+        context.application.bot_data["send_to_requests"].pop(user_id, None)
         record_action("login_cancelled", user_id)
         await close_flow(context, user_id)
         await edit_query_message(query, "Login cancelled.", main_menu(get_account(user_id)))
@@ -1065,6 +1156,78 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_control_owner(user_id):
         await update.effective_message.reply_text("This control bot is private.")
         return
+
+    if context.application.bot_data["send_to_requests"].get(user_id):
+        username = (update.effective_message.text or "").strip().lstrip("@").lower()
+        if not re.fullmatch(r"[a-zA-Z0-9_]{3,32}", username):
+            await update.effective_message.reply_text("Send a valid Telegram username, for example @username.")
+            return
+        account = get_account(user_id)
+        result = context.application.bot_data["download_results"].get(user_id)
+        client = context.application.bot_data.get("account_clients", {}).get(account_key(account)) if account else None
+        if not account or not client or account_settings(account).get("paused") or not result:
+            context.application.bot_data["send_to_requests"].pop(user_id, None)
+            await update.effective_message.reply_text("Account is not available.", reply_markup=main_menu(account))
+            return
+        try:
+            await client.send_file(f"@{username}", result, caption=f"Downloaded via {APP_NAME}")
+            Path(result).unlink(missing_ok=True)
+            context.application.bot_data["download_results"].pop(user_id, None)
+            context.application.bot_data["send_to_requests"].pop(user_id, None)
+            await update.effective_message.reply_text(f"Sent to @{username}.", reply_markup=main_menu(account))
+        except Exception as exc:
+            logger.info("Send downloaded media failed: %s", exc)
+            await update.effective_message.reply_text("Could not send to that username.", reply_markup=main_menu(account))
+        return
+
+    if context.application.bot_data["download_requests"].get(user_id):
+        url = (update.effective_message.text or "").strip()
+        if not re.match(r"^https?://", url, re.IGNORECASE):
+            url = "https://" + url
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            await update.effective_message.reply_text("Send a valid media link.")
+            return
+        account = get_account(user_id)
+        if not account:
+            context.application.bot_data["download_requests"].pop(user_id, None)
+            await update.effective_message.reply_text("Connect an account first.", reply_markup=main_menu())
+            return
+        context.application.bot_data["download_requests"].pop(user_id, None)
+        progress = {"status": "starting", "percent": "0%", "speed": "-", "eta": "-"}
+        status_message = await update.effective_message.reply_text("Starting download...")
+        output_dir = ROOT / "downloads" / str(user_id)
+        download_task = asyncio.create_task(asyncio.to_thread(download_with_ytdlp, url, str(output_dir), progress))
+        try:
+            while not download_task.done():
+                await asyncio.sleep(2)
+                try:
+                    await status_message.edit_text(
+                        f"Downloading... {progress.get('percent', '0%')}\nSpeed: {progress.get('speed', '-')}\nETA: {progress.get('eta', '-')}"
+                    )
+                except Exception:
+                    pass
+            result = await download_task
+            context.application.bot_data["download_results"][user_id] = result
+            await status_message.edit_text("Download complete. Sending it here...")
+            with Path(result).open("rb") as media_file:
+                await context.bot.send_document(
+                    chat_id=user_id,
+                    document=media_file,
+                    caption="Download complete.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("Send to user", callback_data="download_send_to"), InlineKeyboardButton("Done", callback_data="download_done")],
+                        [InlineKeyboardButton("Main menu", callback_data="main")],
+                    ]),
+                )
+        except Exception as exc:
+            logger.info("Download failed: %s", exc)
+            await status_message.edit_text(
+                "Download failed. Check the link and make sure the media is 15 minutes or shorter.",
+                reply_markup=main_menu(account),
+            )
+        return
+
     screenshot_device = context.application.bot_data["screenshot_requests"].get(user_id)
     if screenshot_device:
         url = normalize_screenshot_url(update.effective_message.text or "")
@@ -1313,6 +1476,9 @@ def build_application() -> Application:
     app.bot_data["exclude_requests"] = {}
     app.bot_data["chat_requests"] = {}
     app.bot_data["screenshot_requests"] = {}
+    app.bot_data["download_requests"] = {}
+    app.bot_data["send_to_requests"] = {}
+    app.bot_data["download_results"] = {}
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))
