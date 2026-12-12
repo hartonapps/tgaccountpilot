@@ -9,6 +9,7 @@ import time
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from dotenv import dotenv_values
@@ -40,6 +41,8 @@ ACTIVITY_LOG = ROOT / "activity_log.json"
 logger = logging.getLogger(APP_NAME.lower().replace(" ", "-"))
 START_TIME = time.monotonic()
 MEDIA_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+SCREENSHOT_DEVICE_WIDTHS = {"phone": 430, "tablet": 820, "laptop": 1366}
 
 
 @dataclass
@@ -332,6 +335,26 @@ async def cleanup_media_cache(account: dict) -> None:
         except Exception as exc:
             record_action("anti_delete_cache_cleanup_failed", account.get("owner_id"), error=exc.__class__.__name__)
         await asyncio.sleep(3600)
+
+
+def normalize_screenshot_url(value: str) -> str | None:
+    value = (value or "").strip()
+    if not re.match(r"^https?://", value, re.IGNORECASE):
+        value = "https://" + value
+    parsed = urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return value
+
+
+async def fetch_website_screenshot(url: str, device: str) -> bytes:
+    """Fetch a rendered screenshot without installing or running a browser."""
+    width = SCREENSHOT_DEVICE_WIDTHS[device]
+    screenshot_url = f"https://image.thum.io/get/width/{width}/{url}"
+    async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
+        response = await client.get(screenshot_url)
+        response.raise_for_status()
+        return response.content
 
 
 async def register_account_handlers(client: TelegramClient, account: dict, application: Application) -> None:
@@ -752,7 +775,7 @@ def main_menu(account: dict | None = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("vvwatch", callback_data="feature:vvwatch"), InlineKeyboardButton("anti-delete", callback_data="feature:anti_delete")],
         [InlineKeyboardButton("anti-edit", callback_data="feature:anti_edit"), InlineKeyboardButton("reactions", callback_data="feature:reactions")],
         [InlineKeyboardButton("Ping", callback_data="ping"), InlineKeyboardButton("Runtime", callback_data="runtime")],
-        [InlineKeyboardButton("Settings", callback_data="settings")],
+        [InlineKeyboardButton("Screenshot", callback_data="screenshot"), InlineKeyboardButton("Settings", callback_data="settings")],
         [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
     ])
 
@@ -832,6 +855,22 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
             ]),
         )
+    elif query.data == "screenshot":
+        await edit_query_message(query, "What device type do you want to screenshot in?", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Tablet", callback_data="screenshot_device:tablet"), InlineKeyboardButton("Phone", callback_data="screenshot_device:phone")],
+            [InlineKeyboardButton("Laptop", callback_data="screenshot_device:laptop")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif query.data.startswith("screenshot_device:"):
+        device = query.data.split(":", 1)[1]
+        if device not in SCREENSHOT_DEVICE_WIDTHS:
+            await edit_query_message(query, "Choose a valid device type.", main_menu(get_account(user_id)))
+        else:
+            context.application.bot_data["screenshot_requests"][user_id] = device
+            await edit_query_message(query, f"Send the website link for the {device} screenshot.", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                [InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
     elif query.data == "settings":
         account = get_account(user_id)
         if not account:
@@ -876,6 +915,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ]))
     elif query.data == "main":
         context.application.bot_data["exclude_requests"].pop(user_id, None)
+        context.application.bot_data["chat_requests"].pop(user_id, None)
+        context.application.bot_data["screenshot_requests"].pop(user_id, None)
         await close_flow(context, user_id)
         account = get_account(user_id)
         await edit_query_message(
@@ -1012,6 +1053,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     elif query.data == "cancel":
         context.application.bot_data["exclude_requests"].pop(user_id, None)
         context.application.bot_data["chat_requests"].pop(user_id, None)
+        context.application.bot_data["screenshot_requests"].pop(user_id, None)
         record_action("login_cancelled", user_id)
         await close_flow(context, user_id)
         await edit_query_message(query, "Login cancelled.", main_menu(get_account(user_id)))
@@ -1022,6 +1064,30 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_control_owner(user_id):
         await update.effective_message.reply_text("This control bot is private.")
         return
+    screenshot_device = context.application.bot_data["screenshot_requests"].get(user_id)
+    if screenshot_device:
+        url = normalize_screenshot_url(update.effective_message.text or "")
+        if not url:
+            await update.effective_message.reply_text("Send a valid website link.")
+            return
+        context.application.bot_data["screenshot_requests"].pop(user_id, None)
+        await update.effective_message.reply_text("Taking screenshot...")
+        try:
+            image_bytes = await fetch_website_screenshot(url, screenshot_device)
+            await context.bot.send_photo(
+                chat_id=user_id,
+                photo=image_bytes,
+                caption=f"{screenshot_device.title()} screenshot\n{url}",
+                reply_markup=main_menu(get_account(user_id)),
+            )
+        except Exception as exc:
+            logger.info("Website screenshot failed: %s", exc)
+            await update.effective_message.reply_text(
+                "Screenshot failed. Check the website link and try again.",
+                reply_markup=main_menu(get_account(user_id)),
+            )
+        return
+
     chat_request = context.application.bot_data["chat_requests"].get(user_id)
     if chat_request:
         value = (update.effective_message.text or "").strip()
@@ -1245,6 +1311,7 @@ def build_application() -> Application:
     app.bot_data["media_cache_tasks"] = {}
     app.bot_data["exclude_requests"] = {}
     app.bot_data["chat_requests"] = {}
+    app.bot_data["screenshot_requests"] = {}
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))

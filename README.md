@@ -10,6 +10,8 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+Website screenshots use the lightweight `image.thum.io` rendering endpoint through the existing `httpx` dependency. No Chrome, Edge, browser driver, shell command, or extra system package is required on the host.
+
 Put the BotFather token in `.env`:
 
 ```env
