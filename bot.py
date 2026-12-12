@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from dotenv import dotenv_values
@@ -350,7 +350,8 @@ def normalize_screenshot_url(value: str) -> str | None:
 async def fetch_website_screenshot(url: str, device: str) -> bytes:
     """Fetch a rendered screenshot without installing or running a browser."""
     width = SCREENSHOT_DEVICE_WIDTHS[device]
-    screenshot_url = f"https://image.thum.io/get/width/{width}/{url}"
+    encoded_url = quote(url, safe="")
+    screenshot_url = f"https://image.thum.io/get/noanimate/width/{width}/?url={encoded_url}"
     async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
         response = await client.get(screenshot_url)
         response.raise_for_status()
