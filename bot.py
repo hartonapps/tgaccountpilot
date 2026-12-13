@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from io import BytesIO
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from telegram.error import NetworkError, TimedOut
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telethon import TelegramClient, errors, events, functions, types
 from telethon.sessions import StringSession
 
@@ -88,6 +89,9 @@ def is_control_owner(user_id: int) -> bool:
     """Only the configured owner may use this bot or add an account."""
     if CONTROL_OWNER_ID:
         return int(CONTROL_OWNER_ID) == int(user_id)
+    saved_owner = dotenv_values(ENV_FILE).get("CONTROL_OWNER_ID", "")
+    if saved_owner and str(saved_owner).isdigit():
+        return int(saved_owner) == int(user_id)
     return any(int(account.get("owner_id", 0)) == int(user_id) for account in load_accounts())
 
 
@@ -404,6 +408,31 @@ def download_with_ytdlp(url: str, output_dir: str, progress: dict) -> str:
             path = candidates[0]
     progress["status"] = "finished"
     return str(path)
+
+
+def make_qr_image(value: str) -> BytesIO:
+    import qrcode
+
+    image = qrcode.make(value)
+    output = BytesIO()
+    image.save(output, format="PNG")
+    output.seek(0)
+    return output
+
+
+async def read_qr_image(image_bytes: bytes) -> str:
+    async with httpx.AsyncClient(timeout=30) as client:
+        response = await client.post(
+            "https://api.qrserver.com/v1/read-qr-code/",
+            files={"file": ("qr.png", image_bytes, "image/png")},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    for item in payload if isinstance(payload, list) else []:
+        for symbol in item.get("symbol", []):
+            if symbol.get("error") is None and symbol.get("data"):
+                return str(symbol["data"])
+    raise ValueError("No QR code was found in that image.")
 
 
 async def register_account_handlers(client: TelegramClient, account: dict, application: Application) -> None:
@@ -827,7 +856,7 @@ def main_menu(account: dict | None = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("anti-edit", callback_data="feature:anti_edit")],
         [InlineKeyboardButton("Ping", callback_data="ping"), InlineKeyboardButton("Runtime", callback_data="runtime")],
         [InlineKeyboardButton("Screenshot", callback_data="screenshot"), InlineKeyboardButton("Download", callback_data="download")],
-        [InlineKeyboardButton("Settings", callback_data="settings")],
+        [InlineKeyboardButton("QR Code", callback_data="qr"), InlineKeyboardButton("Settings", callback_data="settings")],
         [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
     ])
 
@@ -858,6 +887,7 @@ def control_help_buttons() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("anti-delete", callback_data="help:anti_delete")],
         [InlineKeyboardButton("anti-edit", callback_data="help:anti_edit")],
         [InlineKeyboardButton("Screenshot", callback_data="help:screenshot"), InlineKeyboardButton("Download", callback_data="help:download")],
+        [InlineKeyboardButton("QR Code", callback_data="help:qr")],
         [InlineKeyboardButton("help", callback_data="help:help")],
         [InlineKeyboardButton("Main menu", callback_data="main")],
     ])
@@ -870,13 +900,14 @@ def control_help_text(feature: str | None = None) -> str:
         "anti_edit": "anti-edit\nSends the old and new text when an incoming message is edited.",
         "screenshot": "Screenshot\nChoose Phone, Tablet, or Laptop, then send a website link with or without https://. The bot returns a rendered image.",
         "download": "Download\nSend a supported media URL. Videos are limited to 15 minutes. After downloading, use Send to user to upload it as a new message through the connected account.",
+        "qr": "QR Code\nCreate a QR code from text or a link, or upload a QR image and the bot will read its contents.",
         "help": "help\nShows the available account commands.",
     }
     return details[feature] if feature else f"{APP_NAME} commands\n\nSelect a command."
 
 
 def control_help_detail_buttons(feature: str) -> InlineKeyboardMarkup:
-    action = "screenshot" if feature == "screenshot" else "download"
+    action = feature if feature in {"screenshot", "download", "qr"} else "main"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Open command", callback_data=action)],
         [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
@@ -885,10 +916,21 @@ def control_help_detail_buttons(feature: str) -> InlineKeyboardMarkup:
 
 async def edit_query_message(query, text: str, reply_markup: InlineKeyboardMarkup) -> None:
     """Edit normal control messages and image-based welcome messages safely."""
-    if query.message and query.message.photo:
-        await query.edit_message_caption(caption=text, reply_markup=reply_markup)
-    else:
-        await query.edit_message_text(text=text, reply_markup=reply_markup)
+    try:
+        if query.message and (
+            query.message.photo or query.message.document or query.message.video
+            or query.message.audio or query.message.voice or query.message.animation
+        ):
+            await query.edit_message_caption(caption=text, reply_markup=reply_markup)
+        else:
+            await query.edit_message_text(text=text, reply_markup=reply_markup)
+    except BadRequest:
+        # Media messages can reject caption/text conversion. Keeping the
+        # buttons is safer than allowing one callback to raise into the app.
+        try:
+            await query.edit_message_reply_markup(reply_markup=reply_markup)
+        except Exception:
+            pass
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -915,6 +957,23 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
             ]),
         )
+    elif query.data == "qr":
+        await edit_query_message(query, "What would you like to do?", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Create QR", callback_data="qr_create"), InlineKeyboardButton("Read QR", callback_data="qr_read")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif query.data == "qr_create":
+        context.application.bot_data["qr_requests"][user_id] = "create"
+        await edit_query_message(query, "Send the text or link for the QR code.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Cancel", callback_data="cancel")],
+            [InlineKeyboardButton("QR Code", callback_data="qr")],
+        ]))
+    elif query.data == "qr_read":
+        context.application.bot_data["qr_requests"][user_id] = "read"
+        await edit_query_message(query, "Send the QR code image.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Cancel", callback_data="cancel")],
+            [InlineKeyboardButton("QR Code", callback_data="qr")],
+        ]))
     elif query.data == "download":
         context.application.bot_data["download_requests"][user_id] = True
         await edit_query_message(query, "Send a video or media link. Maximum length: 15 minutes.", InlineKeyboardMarkup([
@@ -999,6 +1058,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.bot_data["screenshot_requests"].pop(user_id, None)
         context.application.bot_data["download_requests"].pop(user_id, None)
         context.application.bot_data["send_to_requests"].pop(user_id, None)
+        context.application.bot_data["qr_requests"].pop(user_id, None)
         await close_flow(context, user_id)
         account = get_account(user_id)
         await edit_query_message(
@@ -1010,7 +1070,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await edit_query_message(query, control_help_text(), control_help_buttons())
     elif query.data.startswith("help:"):
         feature = query.data.split(":", 1)[1]
-        if feature in {"screenshot", "download"}:
+        if feature in {"screenshot", "download", "qr"}:
             await edit_query_message(query, control_help_text(feature), control_help_detail_buttons(feature))
         else:
             await edit_query_message(query, control_help_text(feature), control_feature_buttons(feature, bool(account_settings(get_account(user_id) or {}).get(feature, False))) if feature != "help" else control_help_buttons())
@@ -1146,6 +1206,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.bot_data["screenshot_requests"].pop(user_id, None)
         context.application.bot_data["download_requests"].pop(user_id, None)
         context.application.bot_data["send_to_requests"].pop(user_id, None)
+        context.application.bot_data["qr_requests"].pop(user_id, None)
         record_action("login_cancelled", user_id)
         await close_flow(context, user_id)
         await edit_query_message(query, "Login cancelled.", main_menu(get_account(user_id)))
@@ -1155,6 +1216,25 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     if not is_control_owner(user_id):
         await update.effective_message.reply_text("This control bot is private.")
+        return
+
+    qr_request = context.application.bot_data["qr_requests"].get(user_id)
+    if qr_request == "create":
+        value = (update.effective_message.text or "").strip()
+        if not value:
+            await update.effective_message.reply_text("Send some text or a link for the QR code.")
+            return
+        context.application.bot_data["qr_requests"].pop(user_id, None)
+        try:
+            await context.bot.send_photo(
+                chat_id=user_id,
+                photo=make_qr_image(value),
+                caption="QR code created.",
+                reply_markup=main_menu(get_account(user_id)),
+            )
+        except Exception as exc:
+            logger.info("QR creation failed: %s", exc)
+            await update.effective_message.reply_text("Could not create the QR code.", reply_markup=main_menu(get_account(user_id)))
         return
 
     if context.application.bot_data["send_to_requests"].get(user_id):
@@ -1214,7 +1294,7 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 await context.bot.send_document(
                     chat_id=user_id,
                     document=media_file,
-                    caption="Download complete.",
+                    caption="Download complete. Save the media before pressing Done or Main menu.",
                     reply_markup=InlineKeyboardMarkup([
                         [InlineKeyboardButton("Send to user", callback_data="download_send_to"), InlineKeyboardButton("Done", callback_data="download_done")],
                         [InlineKeyboardButton("Main menu", callback_data="main")],
@@ -1422,6 +1502,8 @@ async def finish_login(
     }
     accounts.append(account)
     persist_accounts(accounts)
+    if not CONTROL_OWNER_ID and not dotenv_values(ENV_FILE).get("CONTROL_OWNER_ID"):
+        save_env_value("CONTROL_OWNER_ID", str(owner_id))
     record_action(
         "account_connected",
         owner_id,
@@ -1450,8 +1532,37 @@ async def finish_login(
     )
 
 
+async def qr_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    if not is_control_owner(user_id) or context.application.bot_data["qr_requests"].get(user_id) != "read":
+        return
+    context.application.bot_data["qr_requests"].pop(user_id, None)
+    try:
+        if update.message.photo:
+            file_id = update.message.photo[-1].file_id
+        elif update.message.document and (update.message.document.mime_type or "").startswith("image/"):
+            file_id = update.message.document.file_id
+        else:
+            await update.effective_message.reply_text("Send a QR code image.")
+            return
+        telegram_file = await context.bot.get_file(file_id)
+        image_bytes = bytes(await telegram_file.download_as_bytearray())
+        value = await read_qr_image(image_bytes)
+        await update.effective_message.reply_text(f"QR content:\n\n{value}", reply_markup=main_menu(get_account(user_id)))
+    except Exception as exc:
+        logger.info("QR reading failed: %s", exc)
+        await update.effective_message.reply_text("Could not read a QR code from that image.", reply_markup=main_menu(get_account(user_id)))
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.exception("Unhandled bot error", exc_info=context.error)
+    if isinstance(context.error, (NetworkError, TimedOut, httpx.HTTPError)):
+        message = getattr(update, "effective_message", None)
+        if message:
+            try:
+                await message.reply_text("Temporary network problem. Try again shortly.")
+            except Exception:
+                pass
 
 
 def build_application() -> Application:
@@ -1479,8 +1590,10 @@ def build_application() -> Application:
     app.bot_data["download_requests"] = {}
     app.bot_data["send_to_requests"] = {}
     app.bot_data["download_results"] = {}
+    app.bot_data["qr_requests"] = {}
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(button))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, qr_media_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))
     app.add_error_handler(error_handler)
     return app
