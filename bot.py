@@ -856,7 +856,8 @@ def main_menu(account: dict | None = None) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("anti-edit", callback_data="feature:anti_edit")],
         [InlineKeyboardButton("Ping", callback_data="ping"), InlineKeyboardButton("Runtime", callback_data="runtime")],
         [InlineKeyboardButton("Screenshot", callback_data="screenshot"), InlineKeyboardButton("Download", callback_data="download")],
-        [InlineKeyboardButton("QR Code", callback_data="qr"), InlineKeyboardButton("Settings", callback_data="settings")],
+        [InlineKeyboardButton("QR Code", callback_data="qr"), InlineKeyboardButton("Channels & groups", callback_data="spaces")],
+        [InlineKeyboardButton("Settings", callback_data="settings")],
         [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
     ])
 
@@ -888,6 +889,7 @@ def control_help_buttons() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("anti-edit", callback_data="help:anti_edit")],
         [InlineKeyboardButton("Screenshot", callback_data="help:screenshot"), InlineKeyboardButton("Download", callback_data="help:download")],
         [InlineKeyboardButton("QR Code", callback_data="help:qr")],
+        [InlineKeyboardButton("Channels & groups", callback_data="help:spaces")],
         [InlineKeyboardButton("help", callback_data="help:help")],
         [InlineKeyboardButton("Main menu", callback_data="main")],
     ])
@@ -901,13 +903,14 @@ def control_help_text(feature: str | None = None) -> str:
         "screenshot": "Screenshot\nChoose Phone, Tablet, or Laptop, then send a website link with or without https://. The bot returns a rendered image.",
         "download": "Download\nSend a supported media URL. Videos are limited to 15 minutes. After downloading, use Send to user to upload it as a new message through the connected account.",
         "qr": "QR Code\nCreate a QR code from text or a link, or upload a QR image and the bot will read its contents.",
+        "spaces": "Channels & groups\nSee live counts of channels and groups created by the connected account, inspect details, create public/private spaces, edit names/usernames/descriptions, mute or unmute notifications, generate invite links, and leave spaces with confirmation.",
         "help": "help\nShows the available account commands.",
     }
     return details[feature] if feature else f"{APP_NAME} commands\n\nSelect a command."
 
 
 def control_help_detail_buttons(feature: str) -> InlineKeyboardMarkup:
-    action = feature if feature in {"screenshot", "download", "qr"} else "main"
+    action = feature if feature in {"screenshot", "download", "qr", "spaces"} else "main"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Open command", callback_data=action)],
         [InlineKeyboardButton("Help", callback_data="help"), InlineKeyboardButton("Main menu", callback_data="main")],
@@ -931,6 +934,113 @@ async def edit_query_message(query, text: str, reply_markup: InlineKeyboardMarku
             await query.edit_message_reply_markup(reply_markup=reply_markup)
         except Exception:
             pass
+
+
+def space_kind(entity) -> str:
+    return "group" if isinstance(entity, types.Chat) or getattr(entity, "megagroup", False) else "channel"
+
+
+async def owned_spaces(client: TelegramClient) -> tuple[list[object], list[object]]:
+    channels: list[object] = []
+    groups: list[object] = []
+    async for dialog in client.iter_dialogs():
+        entity = dialog.entity
+        if isinstance(entity, types.Channel) and getattr(entity, "creator", False):
+            (groups if getattr(entity, "megagroup", False) else channels).append(entity)
+        elif isinstance(entity, types.Chat) and getattr(entity, "creator", False):
+            groups.append(entity)
+    return channels, groups
+
+
+def space_title(entity) -> str:
+    return getattr(entity, "title", None) or "Untitled"
+
+
+async def space_username_or_link(client: TelegramClient, entity) -> str:
+    username = getattr(entity, "username", None)
+    if username:
+        return f"@{username}"
+    try:
+        invite = await client(functions.messages.ExportChatInviteRequest(peer=entity))
+        return getattr(invite, "link", None) or "Private link unavailable"
+    except Exception:
+        return "Private link unavailable"
+
+
+async def space_details(client: TelegramClient, entity) -> str:
+    try:
+        full = await client(functions.channels.GetFullChannelRequest(entity))
+        members = getattr(full.full_chat, "participants_count", None)
+    except Exception:
+        members = None
+    if members is None:
+        members = getattr(entity, "participants_count", None) or "Unknown"
+    kind = "Group" if space_kind(entity) == "group" else "Channel"
+    identity = await space_username_or_link(client, entity)
+    return f"{kind}\n\nName: {space_title(entity)}\nMembers: {members}\nUsername/link: {identity}"
+
+
+def space_list_markup(kind: str, entities: list[object]) -> InlineKeyboardMarkup:
+    label = "Channel" if kind == "channel" else "Group"
+    rows = [[InlineKeyboardButton(f"Create {label}", callback_data=f"space_create:{kind}")]]
+    rows.extend(
+        [InlineKeyboardButton(f"{index}. {space_title(entity)}", callback_data=f"space_detail:{kind}:{index}")]
+        for index, entity in enumerate(entities, 1)
+    )
+    rows.append([InlineKeyboardButton("Back", callback_data="spaces"), InlineKeyboardButton("Main menu", callback_data="main")])
+    return InlineKeyboardMarkup(rows)
+
+
+def space_manage_markup(kind: str, index: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Edit name", callback_data=f"space_action:{kind}:{index}:name"), InlineKeyboardButton("Edit username", callback_data=f"space_action:{kind}:{index}:username")],
+        [InlineKeyboardButton("Edit description", callback_data=f"space_action:{kind}:{index}:about")],
+        [InlineKeyboardButton("Mute notifications", callback_data=f"space_action:{kind}:{index}:mute"), InlineKeyboardButton("Unmute", callback_data=f"space_action:{kind}:{index}:unmute")],
+        [InlineKeyboardButton("Invite link", callback_data=f"space_action:{kind}:{index}:invite")],
+        [InlineKeyboardButton("Leave", callback_data=f"space_action:{kind}:{index}:leave")],
+        [InlineKeyboardButton("Back", callback_data=f"space_detail:{kind}:{index}"), InlineKeyboardButton("Main menu", callback_data="main")],
+    ])
+
+
+async def get_owned_space(client: TelegramClient, kind: str, index: int):
+    channels, groups = await owned_spaces(client)
+    entities = channels if kind == "channel" else groups
+    position = int(index) - 1
+    if kind not in {"channel", "group"} or position < 0 or position >= len(entities):
+        raise ValueError("Space no longer exists")
+    return entities[position]
+
+
+async def update_space_notifications(client: TelegramClient, entity, muted: bool) -> None:
+    peer = await client.get_input_entity(entity)
+    settings = types.InputPeerNotifySettings(mute_until=2147483647 if muted else 0)
+    await client(functions.account.UpdateNotifySettingsRequest(
+        peer=types.InputNotifyPeer(peer=peer),
+        settings=settings,
+    ))
+
+
+async def get_active_or_temporary_client(application: Application, account: dict):
+    client = application.bot_data.get("account_clients", {}).get(account_key(account))
+    temporary = False
+    if not client:
+        client = TelegramClient(StringSession(account["session"]), account["api_id"], account["api_hash"])
+        await client.start()
+        temporary = True
+    return client, temporary
+
+
+async def create_space(client: TelegramClient, kind: str, name: str, visibility: str, username: str | None = None):
+    result = await client(functions.channels.CreateChannelRequest(
+        title=name,
+        about=f"Created with {APP_NAME}",
+        broadcast=kind == "channel",
+        megagroup=kind == "group",
+    ))
+    entity = result.chats[0]
+    if visibility == "public":
+        await client(functions.channels.UpdateUsernameRequest(channel=entity, username=username))
+    return entity
 
 
 async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -957,6 +1067,175 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 [InlineKeyboardButton("🏠 Main menu", callback_data="main")],
             ]),
         )
+    elif query.data == "spaces":
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            client = None
+            temporary = False
+            try:
+                client, temporary = await get_active_or_temporary_client(context.application, account)
+                channels, groups = await owned_spaces(client)
+                context.application.bot_data.setdefault("owned_spaces", {})[user_id] = {"channel": channels, "group": groups}
+                await edit_query_message(
+                    query,
+                    "Channels and groups you own. Click to manage.",
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton(f"CHANNEL ({len(channels)})", callback_data="space_list:channel"), InlineKeyboardButton(f"GROUPS ({len(groups)})", callback_data="space_list:group")],
+                        [InlineKeyboardButton("Back", callback_data="main"), InlineKeyboardButton("Main menu", callback_data="main")],
+                    ]),
+                )
+            except Exception as exc:
+                logger.info("Could not load owned spaces: %s", exc)
+                await edit_query_message(query, "Could not load channels and groups. Try again shortly.", main_menu(account))
+            finally:
+                if temporary and client:
+                    await client.disconnect()
+    elif query.data.startswith("space_list:"):
+        kind = query.data.split(":", 1)[1]
+        account = get_account(user_id)
+        if not account or kind not in {"channel", "group"}:
+            await edit_query_message(query, "No connected account.", main_menu(account))
+        else:
+            client = None
+            temporary = False
+            try:
+                client, temporary = await get_active_or_temporary_client(context.application, account)
+                channels, groups = await owned_spaces(client)
+                entities = channels if kind == "channel" else groups
+                context.application.bot_data.setdefault("owned_spaces", {})[user_id] = {"channel": channels, "group": groups}
+                label = "channels" if kind == "channel" else "groups"
+                await edit_query_message(query, f"Your {label}.", space_list_markup(kind, entities))
+            except Exception as exc:
+                logger.info("Could not load owned %s: %s", kind, exc)
+                await edit_query_message(query, "Could not load that list. Try again shortly.", main_menu(account))
+            finally:
+                if temporary and client:
+                    await client.disconnect()
+    elif query.data.startswith("space_detail:"):
+        _, kind, index_text = query.data.split(":", 2)
+        account = get_account(user_id)
+        client = None
+        temporary = False
+        try:
+            index = int(index_text) - 1
+            client, temporary = await get_active_or_temporary_client(context.application, account)
+            channels, groups = await owned_spaces(client)
+            entities = channels if kind == "channel" else groups
+            if index < 0 or index >= len(entities):
+                raise ValueError("Space no longer exists")
+            await edit_query_message(query, await space_details(client, entities[index]), InlineKeyboardMarkup([
+                [InlineKeyboardButton("Manage", callback_data=f"space_manage:{kind}:{index + 1}")],
+                [InlineKeyboardButton("Back", callback_data=f"space_list:{kind}"), InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
+        except Exception as exc:
+            logger.info("Could not load space details: %s", exc)
+            await edit_query_message(query, "Could not load those details. Try again shortly.", main_menu(account))
+        finally:
+            if temporary and client:
+                await client.disconnect()
+    elif query.data.startswith("space_manage:"):
+        _, kind, index_text = query.data.split(":", 2)
+        account = get_account(user_id)
+        client = None
+        temporary = False
+        try:
+            client, temporary = await get_active_or_temporary_client(context.application, account)
+            entity = await get_owned_space(client, kind, int(index_text))
+            await edit_query_message(query, f"Manage {space_title(entity)}", space_manage_markup(kind, int(index_text)))
+        except Exception as exc:
+            logger.info("Could not open space management: %s", exc)
+            await edit_query_message(query, "Could not open management. Try again shortly.", main_menu(account))
+        finally:
+            if temporary and client:
+                await client.disconnect()
+    elif query.data.startswith("space_action:"):
+        _, kind, index_text, action = query.data.split(":", 3)
+        account = get_account(user_id)
+        client = None
+        temporary = False
+        try:
+            client, temporary = await get_active_or_temporary_client(context.application, account)
+            entity = await get_owned_space(client, kind, int(index_text))
+            index = int(index_text)
+            if action in {"name", "username", "about"}:
+                context.application.bot_data["space_action"][user_id] = {"kind": kind, "index": index, "action": action}
+                prompt = {"name": "Send the new name.", "username": "Send the new public username without @, or send private to remove it.", "about": "Send the new description."}[action]
+                await edit_query_message(query, prompt, InlineKeyboardMarkup([
+                    [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                    [InlineKeyboardButton("Back", callback_data=f"space_manage:{kind}:{index}")],
+                ]))
+            elif action in {"mute", "unmute"}:
+                await update_space_notifications(client, entity, action == "mute")
+                await edit_query_message(query, f"Notifications {'muted' if action == 'mute' else 'unmuted'}.", space_manage_markup(kind, index))
+            elif action == "invite":
+                link = await space_username_or_link(client, entity)
+                await edit_query_message(query, f"Invite link / username:\n\n{link}", space_manage_markup(kind, index))
+            elif action == "leave":
+                await edit_query_message(query, f"Leave {space_title(entity)}?\nThis removes it from the connected account.", InlineKeyboardMarkup([
+                    [InlineKeyboardButton("Confirm leave", callback_data=f"space_leave:{kind}:{index}"), InlineKeyboardButton("Cancel", callback_data=f"space_manage:{kind}:{index}")],
+                ]))
+        except Exception as exc:
+            logger.info("Could not perform space action: %s", exc)
+            await edit_query_message(query, "That action failed. Check the account permissions and try again.", main_menu(account))
+        finally:
+            if temporary and client:
+                await client.disconnect()
+    elif query.data.startswith("space_leave:"):
+        _, kind, index_text = query.data.split(":", 2)
+        account = get_account(user_id)
+        client = None
+        temporary = False
+        try:
+            client, temporary = await get_active_or_temporary_client(context.application, account)
+            entity = await get_owned_space(client, kind, int(index_text))
+            await client.delete_dialog(entity)
+            await edit_query_message(query, "Left successfully.", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Back", callback_data="spaces"), InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
+        except Exception as exc:
+            logger.info("Could not leave space: %s", exc)
+            await edit_query_message(query, "Could not leave it. Try again shortly.", main_menu(account))
+        finally:
+            if temporary and client:
+                await client.disconnect()
+    elif query.data.startswith("space_create:"):
+        kind = query.data.split(":", 1)[1]
+        context.application.bot_data["space_creation"][user_id] = {"kind": kind, "step": "name"}
+        await edit_query_message(query, f"Send the {kind} name.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Cancel", callback_data="cancel")],
+            [InlineKeyboardButton("Back", callback_data=f"space_list:{kind}")],
+        ]))
+    elif query.data.startswith("space_visibility:"):
+        _, kind, visibility = query.data.split(":", 2)
+        flow = context.application.bot_data["space_creation"].get(user_id)
+        if not flow or flow.get("kind") != kind:
+            await edit_query_message(query, "Start the creation flow again.", main_menu(get_account(user_id)))
+        elif visibility == "public":
+            flow["step"] = "username"
+            flow["visibility"] = visibility
+            await edit_query_message(query, "Send the public username without @.", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                [InlineKeyboardButton("Back", callback_data=f"space_create:{kind}")],
+            ]))
+        else:
+            account = get_account(user_id)
+            client = None
+            temporary = False
+            try:
+                client, temporary = await get_active_or_temporary_client(context.application, account)
+                entity = await create_space(client, kind, flow["name"], "private")
+                context.application.bot_data["space_creation"].pop(user_id, None)
+                await edit_query_message(query, f"Private {kind} created.\n\n{await space_details(client, entity)}", InlineKeyboardMarkup([
+                    [InlineKeyboardButton("Back", callback_data=f"space_list:{kind}"), InlineKeyboardButton("Main menu", callback_data="main")],
+                ]))
+            except Exception as exc:
+                logger.info("Could not create private %s: %s", kind, exc)
+                await edit_query_message(query, "Could not create it. Check the name and try again.", main_menu(account))
+            finally:
+                if temporary and client:
+                    await client.disconnect()
     elif query.data == "qr":
         await edit_query_message(query, "What would you like to do?", InlineKeyboardMarkup([
             [InlineKeyboardButton("Create QR", callback_data="qr_create"), InlineKeyboardButton("Read QR", callback_data="qr_read")],
@@ -1059,6 +1338,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.bot_data["download_requests"].pop(user_id, None)
         context.application.bot_data["send_to_requests"].pop(user_id, None)
         context.application.bot_data["qr_requests"].pop(user_id, None)
+        context.application.bot_data["space_creation"].pop(user_id, None)
+        context.application.bot_data["space_action"].pop(user_id, None)
         await close_flow(context, user_id)
         account = get_account(user_id)
         await edit_query_message(
@@ -1067,10 +1348,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             main_menu(account),
         )
     elif query.data == "help":
-        await edit_query_message(query, control_help_text(), control_help_buttons())
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "Connect an account first.", main_menu())
+        else:
+            await edit_query_message(query, control_help_text(), control_help_buttons())
     elif query.data.startswith("help:"):
         feature = query.data.split(":", 1)[1]
-        if feature in {"screenshot", "download", "qr"}:
+        if feature in {"screenshot", "download", "qr", "spaces"}:
             await edit_query_message(query, control_help_text(feature), control_help_detail_buttons(feature))
         else:
             await edit_query_message(query, control_help_text(feature), control_feature_buttons(feature, bool(account_settings(get_account(user_id) or {}).get(feature, False))) if feature != "help" else control_help_buttons())
@@ -1180,14 +1465,14 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 started = time.perf_counter()
                 me = await client.get_me()
                 latency_ms = (time.perf_counter() - started) * 1000
-                ping_text = f"Ping: {latency_ms:.0f} ms"
+                ping_text = f"TG Account Pilot ping! 😂\nPong! {latency_ms / 1000:.2f} seconds 🏓"
                 try:
                     await client.send_message("me", ping_text)
                 except Exception as exc:
                     logger.info("Could not save ping result: %s", exc)
                 await context.bot.send_message(
                     user_id,
-                    ping_text,
+                    "Ponged! 🏓 Check your Telegram Saved Messages.",
                     reply_markup=main_menu(account),
                 )
                 record_action("ping_saved", user_id, telegram_user_id=me.id, latency_ms=round(latency_ms))
@@ -1207,6 +1492,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.application.bot_data["download_requests"].pop(user_id, None)
         context.application.bot_data["send_to_requests"].pop(user_id, None)
         context.application.bot_data["qr_requests"].pop(user_id, None)
+        context.application.bot_data["space_creation"].pop(user_id, None)
+        context.application.bot_data["space_action"].pop(user_id, None)
         record_action("login_cancelled", user_id)
         await close_flow(context, user_id)
         await edit_query_message(query, "Login cancelled.", main_menu(get_account(user_id)))
@@ -1217,6 +1504,86 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_control_owner(user_id):
         await update.effective_message.reply_text("This control bot is private.")
         return
+
+    space_action = context.application.bot_data["space_action"].get(user_id)
+    if space_action:
+        value = (update.effective_message.text or "").strip()
+        if not value:
+            await update.effective_message.reply_text("Send a value.")
+            return
+        account = get_account(user_id)
+        client = None
+        temporary = False
+        try:
+            client, temporary = await get_active_or_temporary_client(context.application, account)
+            kind = space_action["kind"]
+            index = int(space_action["index"])
+            entity = await get_owned_space(client, kind, index)
+            action = space_action["action"]
+            if action == "name":
+                await client(functions.channels.EditTitleRequest(channel=entity, title=value[:128]))
+            elif action == "about":
+                await client(functions.channels.EditAboutRequest(channel=entity, about=value[:255]))
+            elif action == "username":
+                username = "" if value.lower() == "private" else value.lstrip("@").lower()
+                if username and not re.fullmatch(r"[a-z][a-z0-9_]{4,31}", username):
+                    raise ValueError("Invalid username")
+                await client(functions.channels.UpdateUsernameRequest(channel=entity, username=username))
+            context.application.bot_data["space_action"].pop(user_id, None)
+            await update.effective_message.reply_text(
+                f"Updated successfully.\n\n{await space_details(client, entity)}",
+                reply_markup=space_manage_markup(kind, index),
+            )
+        except Exception as exc:
+            logger.info("Could not edit owned space: %s", exc)
+            await update.effective_message.reply_text("Could not update it. Check the value and account permissions, then try again.")
+        finally:
+            if temporary and client:
+                await client.disconnect()
+        return
+
+    space_flow = context.application.bot_data["space_creation"].get(user_id)
+    if space_flow:
+        value = (update.effective_message.text or "").strip()
+        if space_flow.get("step") == "name":
+            if not value or len(value) > 128:
+                await update.effective_message.reply_text("Send a name up to 128 characters.")
+                return
+            space_flow["name"] = value
+            space_flow["step"] = "visibility"
+            kind = space_flow["kind"]
+            await update.effective_message.reply_text(
+                "Choose visibility.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("Public", callback_data=f"space_visibility:{kind}:public"), InlineKeyboardButton("Private", callback_data=f"space_visibility:{kind}:private")],
+                    [InlineKeyboardButton("Cancel", callback_data="cancel")],
+                ]),
+            )
+            return
+        if space_flow.get("step") == "username":
+            username = value.lstrip("@").lower()
+            if not re.fullmatch(r"[a-z][a-z0-9_]{4,31}", username):
+                await update.effective_message.reply_text("Send a valid public username without @.")
+                return
+            account = get_account(user_id)
+            client = None
+            temporary = False
+            try:
+                client, temporary = await get_active_or_temporary_client(context.application, account)
+                entity = await create_space(client, space_flow["kind"], space_flow["name"], "public", username)
+                kind = space_flow["kind"]
+                context.application.bot_data["space_creation"].pop(user_id, None)
+                await update.effective_message.reply_text(
+                    f"Public {kind} created.\n\n{await space_details(client, entity)}",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=f"space_list:{kind}"), InlineKeyboardButton("Main menu", callback_data="main")]]),
+                )
+            except Exception as exc:
+                logger.info("Could not create public space: %s", exc)
+                await update.effective_message.reply_text("Could not create it. Check the username and try again.")
+            finally:
+                if temporary and client:
+                    await client.disconnect()
+            return
 
     qr_request = context.application.bot_data["qr_requests"].get(user_id)
     if qr_request == "create":
@@ -1554,6 +1921,84 @@ async def qr_media_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await update.effective_message.reply_text("Could not read a QR code from that image.", reply_markup=main_menu(get_account(user_id)))
 
 
+async def slash_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user_id = update.effective_user.id
+    if not is_control_owner(user_id):
+        await update.effective_message.reply_text("This control bot is private.")
+        return
+    command = (update.effective_message.text or "").split()[0].split("@", 1)[0].lstrip("/").lower()
+    account = get_account(user_id)
+    if command == "help":
+        if account:
+            await update.effective_message.reply_text(control_help_text(), reply_markup=control_help_buttons())
+        else:
+            await update.effective_message.reply_text("Connect an account first.", reply_markup=main_menu())
+    elif command in {"screenshot", "ss"}:
+        await update.effective_message.reply_text("What device type do you want to screenshot in?", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Tablet", callback_data="screenshot_device:tablet"), InlineKeyboardButton("Phone", callback_data="screenshot_device:phone")],
+            [InlineKeyboardButton("Laptop", callback_data="screenshot_device:laptop")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif command in {"download", "dl"}:
+        context.application.bot_data["download_requests"][user_id] = True
+        await update.effective_message.reply_text("Send a video or media link. Maximum length: 15 minutes.", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Cancel", callback_data="cancel"), InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif command in {"qr", "qrcode"}:
+        await update.effective_message.reply_text("What would you like to do?", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Create QR", callback_data="qr_create"), InlineKeyboardButton("Read QR", callback_data="qr_read")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif command in {"channels", "channel", "groups", "group", "manage"}:
+        if not account:
+            await update.effective_message.reply_text("No connected account.", reply_markup=main_menu())
+            return
+        await update.effective_message.reply_text("Channels and groups you own. Click to manage.", reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("CHANNEL (refresh)", callback_data="space_list:channel"), InlineKeyboardButton("GROUPS (refresh)", callback_data="space_list:group")],
+            [InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif command in {"vvwatch", "anti_delete", "antidelete", "anti_edit", "antiedit"}:
+        command = {"antidelete": "anti_delete", "antiedit": "anti_edit"}.get(command, command)
+        if not account:
+            await update.effective_message.reply_text("No connected account.", reply_markup=main_menu())
+        else:
+            await update.effective_message.reply_text(control_feature_text(command, bool(account_settings(account).get(command))), reply_markup=control_feature_buttons(command, bool(account_settings(account).get(command))))
+    elif command == "settings":
+        if not account:
+            await update.effective_message.reply_text("No connected account.", reply_markup=main_menu())
+        else:
+            settings = account_settings(account)
+            await update.effective_message.reply_text("Settings\n\nAccount and cache controls.", reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("Resume account" if settings.get("paused") else "Pause account", callback_data="resume" if settings.get("paused") else "pause")],
+                [InlineKeyboardButton("Media cache", callback_data="media_cache"), InlineKeyboardButton("Delete account", callback_data="delete")],
+                [InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
+    elif command == "runtime":
+        await update.effective_message.reply_text(f"Runtime: {format_runtime(time.monotonic() - START_TIME)}", reply_markup=main_menu(account))
+    elif command == "main":
+        await update.effective_message.reply_text(control_account_text(account) if account else f"{APP_NAME}\n{APP_SIGNATURE}\n\nNo account connected.", reply_markup=main_menu(account))
+    elif command == "ping":
+        if not account:
+            await update.effective_message.reply_text("No connected account.", reply_markup=main_menu())
+        else:
+            client = None
+            temporary = False
+            try:
+                client, temporary = await get_active_or_temporary_client(context.application, account)
+                started = time.perf_counter()
+                await client.get_me()
+                seconds = time.perf_counter() - started
+                await client.send_message("me", f"TG Account Pilot ping! 😂\nPong! {seconds:.2f} seconds 🏓")
+                await update.effective_message.reply_text("Ponged! 🏓 Check your Telegram Saved Messages.", reply_markup=main_menu(account))
+            except Exception:
+                await update.effective_message.reply_text("Ping failed. Try again shortly.", reply_markup=main_menu(account))
+            finally:
+                if temporary and client:
+                    await client.disconnect()
+    else:
+        await update.effective_message.reply_text("Unknown command. Use /help.", reply_markup=main_menu(account))
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger.exception("Unhandled bot error", exc_info=context.error)
     if isinstance(context.error, (NetworkError, TimedOut, httpx.HTTPError)):
@@ -1591,7 +2036,14 @@ def build_application() -> Application:
     app.bot_data["send_to_requests"] = {}
     app.bot_data["download_results"] = {}
     app.bot_data["qr_requests"] = {}
+    app.bot_data["space_creation"] = {}
+    app.bot_data["space_action"] = {}
+    app.bot_data["owned_spaces"] = {}
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler([
+        "help", "screenshot", "ss", "download", "dl", "qr", "qrcode", "channels", "groups", "manage",
+        "vvwatch", "anti_delete", "antidelete", "anti_edit", "antiedit", "settings", "ping", "runtime", "main", "channel", "group",
+    ], slash_command))
     app.add_handler(CallbackQueryHandler(button))
     app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, qr_media_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, message))
