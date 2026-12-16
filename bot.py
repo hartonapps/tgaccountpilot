@@ -485,8 +485,9 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
             return ""
 
     def chat_is_excluded(settings: dict, chat_id: int | None, username: str = "") -> bool:
-        excluded = {str(item).lstrip("@").lower() for item in settings.get("excluded_chats", [])}
-        return any(value in excluded for value in {str(chat_id or ""), str(username or "").lstrip("@")} if value)
+        # Media caching is an allowlist: no chat is cached until explicitly added.
+        allowed = {str(item).lstrip("@").lower() for item in settings.get("cache_chats", [])}
+        return not any(value in allowed for value in {str(chat_id or ""), str(username or "").lstrip("@")} if value)
 
     async def event_caption(chat_id: int | None, message_id: int, sender_id: int | None, date=None, suffix: str = "") -> str:
         chat_name = "Unknown chat"
@@ -838,6 +839,7 @@ def account_settings(account: dict) -> dict:
     settings["reactions"] = False
     settings.setdefault("paused", False)
     settings.setdefault("excluded_chats", [])
+    settings.setdefault("cache_chats", [])
     excluded = settings.setdefault("excluded_users", {})
     for feature in ("vvwatch", "anti_delete", "anti_edit"):
         excluded.setdefault(feature, [])
@@ -1306,29 +1308,30 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not account:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
-            await edit_query_message(query, "Media cache\n\nExcluded chats are not downloaded or cached.", InlineKeyboardMarkup([
-                [InlineKeyboardButton("Exclude chat", callback_data="exclude_chat"), InlineKeyboardButton("Include chat", callback_data="include_chat")],
-                [InlineKeyboardButton("List excluded", callback_data="list_excluded_chats")],
+            await edit_query_message(query, "Media cache\n\nNothing is cached by default. Add only the chats whose media you want to monitor.", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Add chat to cache", callback_data="add_cache_chat"), InlineKeyboardButton("Remove chat", callback_data="remove_cache_chat")],
+                [InlineKeyboardButton("List allowed chats", callback_data="list_cache_chats")],
                 [InlineKeyboardButton("Settings", callback_data="settings"), InlineKeyboardButton("Main menu", callback_data="main")],
             ]))
-    elif query.data in {"exclude_chat", "include_chat"}:
+    elif query.data in {"add_cache_chat", "remove_cache_chat"}:
         account = get_account(user_id)
         if not account:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
-            context.application.bot_data["chat_requests"][user_id] = "exclude" if query.data == "exclude_chat" else "include"
+            context.application.bot_data["chat_requests"][user_id] = "add" if query.data == "add_cache_chat" else "remove"
             await edit_query_message(query, "Send the chat username or numeric chat ID.", InlineKeyboardMarkup([
                 [InlineKeyboardButton("Cancel", callback_data="cancel")],
                 [InlineKeyboardButton("Media cache", callback_data="media_cache")],
             ]))
-    elif query.data == "list_excluded_chats":
+    elif query.data == "list_cache_chats":
         account = get_account(user_id)
         if not account:
             await edit_query_message(query, "No connected account.", main_menu())
         else:
-            excluded = account_settings(account).get("excluded_chats", [])
+            allowed = account_settings(account).get("cache_chats", [])
+            excluded = allowed
             listed = "\n".join(f"• {item}" for item in excluded) or "None"
-            await edit_query_message(query, f"Excluded chats\n\n{listed}", InlineKeyboardMarkup([
+            await edit_query_message(query, f"Chats allowed for media caching\n\n{listed}", InlineKeyboardMarkup([
                 [InlineKeyboardButton("Media cache", callback_data="media_cache"), InlineKeyboardButton("Main menu", callback_data="main")],
             ]))
     elif query.data == "main":
@@ -1709,15 +1712,15 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         account = get_account(user_id)
         if account:
             settings = account_settings(account)
-            excluded = settings.setdefault("excluded_chats", [])
-            if chat_request == "exclude" and normalized not in excluded:
-                excluded.append(normalized)
-            elif chat_request == "include":
-                excluded[:] = [item for item in excluded if item.lower() != normalized]
-            save_account_settings(account, excluded_chats=excluded)
+            allowed = settings.setdefault("cache_chats", [])
+            if chat_request == "add" and normalized not in allowed:
+                allowed.append(normalized)
+            elif chat_request == "remove":
+                allowed[:] = [item for item in allowed if item.lower() != normalized]
+            save_account_settings(account, cache_chats=allowed)
             context.application.bot_data["chat_requests"].pop(user_id, None)
-            action = "excluded from" if chat_request == "exclude" else "included in"
-            await update.effective_message.reply_text(f"{normalized} {action} media cache.", reply_markup=main_menu(account))
+            action = "added to" if chat_request == "add" else "removed from"
+            await update.effective_message.reply_text(f"{normalized} {action} media cache allowlist.", reply_markup=main_menu(account))
         return
 
     exclude_feature = context.application.bot_data["exclude_requests"].get(user_id)
