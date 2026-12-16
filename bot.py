@@ -14,7 +14,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 from dotenv import dotenv_values
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -207,19 +207,36 @@ async def send_control_setup(application: Application, client: TelegramClient, a
     bot_user = await application.bot.get_me()
     bot_link = f"https://t.me/{bot_user.username}" if bot_user.username else "Open the control bot chat"
     caption = f"{APP_NAME}\n{APP_SIGNATURE}\n\nAccount control panel:\n{bot_link}"
+    welcome_image = None
+    if WELCOME_IMAGE_URL.strip():
+        try:
+            async with httpx.AsyncClient(timeout=20, follow_redirects=True) as http:
+                response = await http.get(WELCOME_IMAGE_URL.strip())
+                response.raise_for_status()
+                from PIL import Image
+                image = Image.open(BytesIO(response.content)).convert("RGB")
+                converted = BytesIO()
+                converted.name = "tg_account_pilot_welcome.jpg"
+                image.save(converted, format="JPEG", quality=90)
+                converted.seek(0)
+                welcome_image = converted
+        except Exception as exc:
+            logger.info("Could not prepare welcome image: %s", exc)
     try:
         try:
-            if WELCOME_IMAGE_URL.strip():
-                await client.send_file("me", WELCOME_IMAGE_URL.strip(), caption=caption)
+            if welcome_image is not None:
+                welcome_image.seek(0)
+                await client.send_file("me", welcome_image, caption=caption, force_document=False)
             else:
                 await client.send_message("me", caption)
             record_action("saved_messages_panel_sent", account.get("owner_id"), telegram_user_id=account.get("telegram_user_id"))
         except Exception as exc:
             record_action("saved_messages_panel_failed", account.get("owner_id"), error=exc.__class__.__name__)
-        if WELCOME_IMAGE_URL.strip():
+        if welcome_image is not None:
+            welcome_image.seek(0)
             message = await application.bot.send_photo(
                 chat_id=chat_id,
-                photo=WELCOME_IMAGE_URL.strip(),
+                photo=welcome_image,
                 caption=caption,
                 reply_markup=main_menu(account),
             )
@@ -341,6 +358,29 @@ async def cleanup_media_cache(account: dict) -> None:
         await asyncio.sleep(3600)
 
 
+def clear_media_cache_files(account: dict) -> tuple[int, int]:
+    """Delete only cached deleted-media files for one connected account."""
+    cache_root = ROOT / "account_media" / str(account.get("telegram_user_id")) / "deleted_cache"
+    files = 0
+    bytes_cleared = 0
+    if not cache_root.exists():
+        return files, bytes_cleared
+    for path in sorted(cache_root.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        if path.is_file():
+            try:
+                bytes_cleared += path.stat().st_size
+                path.unlink()
+                files += 1
+            except OSError:
+                pass
+        elif path.is_dir():
+            try:
+                path.rmdir()
+            except OSError:
+                pass
+    return files, bytes_cleared
+
+
 def normalize_screenshot_url(value: str) -> str | None:
     value = (value or "").strip()
     if not re.match(r"^https?://", value, re.IGNORECASE):
@@ -441,6 +481,14 @@ async def register_account_handlers(client: TelegramClient, account: dict, appli
     private_cache: dict[int, dict[str, object]] = {}
     reported_deletes: dict[tuple[int, int], float] = {}
     reported_reactions: dict[tuple[int, int, str], float] = {}
+
+    async def clear_runtime_cache() -> None:
+        message_cache.clear()
+        private_cache.clear()
+        reported_deletes.clear()
+        reported_reactions.clear()
+
+    application.bot_data.setdefault("cache_clearers", {})[account_key(account)] = clear_runtime_cache
 
     async def sender_details(sender_id: int | None) -> str:
         if not sender_id:
@@ -1025,7 +1073,7 @@ async def update_space_notifications(client: TelegramClient, entity, muted: bool
 async def get_active_or_temporary_client(application: Application, account: dict):
     client = application.bot_data.get("account_clients", {}).get(account_key(account))
     temporary = False
-    if not client:
+    if not client or not client.is_connected():
         client = TelegramClient(StringSession(account["session"]), account["api_id"], account["api_hash"])
         await client.start()
         temporary = True
@@ -1311,7 +1359,26 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await edit_query_message(query, "Media cache\n\nNothing is cached by default. Add only the chats whose media you want to monitor.", InlineKeyboardMarkup([
                 [InlineKeyboardButton("Add chat to cache", callback_data="add_cache_chat"), InlineKeyboardButton("Remove chat", callback_data="remove_cache_chat")],
                 [InlineKeyboardButton("List allowed chats", callback_data="list_cache_chats")],
+                [InlineKeyboardButton("Clear cached media", callback_data="clear_cache")],
                 [InlineKeyboardButton("Settings", callback_data="settings"), InlineKeyboardButton("Main menu", callback_data="main")],
+            ]))
+    elif query.data == "clear_cache":
+        await edit_query_message(query, "Clear all cached deleted media for this account?\nThis cannot be undone.", InlineKeyboardMarkup([
+            [InlineKeyboardButton("Confirm clear cache", callback_data="clear_cache_confirm")],
+            [InlineKeyboardButton("Back", callback_data="media_cache"), InlineKeyboardButton("Main menu", callback_data="main")],
+        ]))
+    elif query.data == "clear_cache_confirm":
+        account = get_account(user_id)
+        if not account:
+            await edit_query_message(query, "No connected account.", main_menu())
+        else:
+            files, bytes_cleared = clear_media_cache_files(account)
+            clearer = context.application.bot_data.get("cache_clearers", {}).get(account_key(account))
+            if clearer:
+                await clearer()
+            size_mb = bytes_cleared / (1024 * 1024)
+            await edit_query_message(query, f"Cache cleared.\n\nFiles removed: {files}\nSpace freed: {size_mb:.2f} MB", InlineKeyboardMarkup([
+                [InlineKeyboardButton("Media cache", callback_data="media_cache"), InlineKeyboardButton("Main menu", callback_data="main")],
             ]))
     elif query.data in {"add_cache_chat", "remove_cache_chat"}:
         account = get_account(user_id)
@@ -1448,6 +1515,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             client = context.application.bot_data.get("account_clients", {}).pop(key, None)
             if client:
                 await client.disconnect()
+            context.application.bot_data.get("cache_clearers", {}).pop(key, None)
             persist_accounts([item for item in load_accounts() if account_key(item) != account_key(account)])
             record_action("account_deleted", user_id, telegram_user_id=account.get("telegram_user_id"))
             await edit_query_message(query, "Account deleted.", main_menu())
@@ -1539,7 +1607,7 @@ async def message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             )
         except Exception as exc:
             logger.info("Could not edit owned space: %s", exc)
-            await update.effective_message.reply_text("Could not update it. Check the value and account permissions, then try again.")
+            await update.effective_message.reply_text(f"The connected Telegram account could not update it.\n\nReason: {str(exc)[:300]}")
         finally:
             if temporary and client:
                 await client.disconnect()
@@ -2013,6 +2081,27 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
                 pass
 
 
+async def post_init(application: Application) -> None:
+    await start_account_clients(application)
+    try:
+        await application.bot.set_my_commands([
+            BotCommand("start", "Open the control panel"),
+            BotCommand("help", "Show available commands"),
+            BotCommand("ping", "Ping the connected account"),
+            BotCommand("screenshot", "Screenshot a website"),
+            BotCommand("download", "Download media"),
+            BotCommand("qrcode", "Create or read a QR code"),
+            BotCommand("channels", "Manage owned channels and groups"),
+            BotCommand("vvwatch", "Toggle view-once monitoring"),
+            BotCommand("antidelete", "Toggle deleted-message alerts"),
+            BotCommand("antiedit", "Toggle edited-message alerts"),
+            BotCommand("settings", "Open account settings"),
+            BotCommand("runtime", "Show bot runtime"),
+        ])
+    except Exception as exc:
+        logger.info("Could not register bot commands: %s", exc)
+
+
 def build_application() -> Application:
     token = (dotenv_values(ENV_FILE).get("BOT_TOKEN") or "").strip()
     if not token:
@@ -2020,7 +2109,7 @@ def build_application() -> Application:
     app = (
         Application.builder()
         .token(token)
-        .post_init(start_account_clients)
+        .post_init(post_init)
         .post_stop(stop_account_clients)
         .connect_timeout(30)
         .read_timeout(30)
@@ -2032,6 +2121,7 @@ def build_application() -> Application:
     app.bot_data["account_clients"] = {}
     app.bot_data["account_client_tasks"] = {}
     app.bot_data["media_cache_tasks"] = {}
+    app.bot_data["cache_clearers"] = {}
     app.bot_data["exclude_requests"] = {}
     app.bot_data["chat_requests"] = {}
     app.bot_data["screenshot_requests"] = {}
